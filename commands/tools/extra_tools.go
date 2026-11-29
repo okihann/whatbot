@@ -141,33 +141,54 @@ func cmdAlkitab(client *whatsmeow.Client, msg *events.Message, args []string) {
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✝️ *%s* (%s)\n\n%s", res.Reference, res.TranslationName, strings.TrimSpace(res.Text)))
 }
 
+func fetchWikiSummary(ctx context.Context, host, title string) (resTitle, extract, pageURL string, ok bool) {
+	u := fmt.Sprintf("https://%s/api/rest_v1/page/summary/%s", host, url.PathEscape(strings.ReplaceAll(title, " ", "_")))
+	body, _, err := utils.HTTPGetBytes(ctx, u, nil)
+	if err != nil {
+		return "", "", "", false
+	}
+	var res struct {
+		Title       string `json:"title"`
+		Extract     string `json:"extract"`
+		ContentURLs struct {
+			Desktop struct{ Page string } `json:"desktop"`
+		} `json:"content_urls"`
+	}
+	if json.Unmarshal(body, &res) == nil && strings.TrimSpace(res.Extract) != "" {
+		return res.Title, res.Extract, res.ContentURLs.Desktop.Page, true
+	}
+	return "", "", "", false
+}
+
 func cmdWiki(client *whatsmeow.Client, msg *events.Message, args []string) {
 	q := strings.TrimSpace(strings.Join(args, " "))
 	if q == "" {
 		utils.SendReply(client, msg.Info.Chat, "📚 Usage: `.wiki <topic>` (e.g. `.wiki Indonesia`)")
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	for _, host := range []string{"id.wikipedia.org", "en.wikipedia.org"} {
-		u := fmt.Sprintf("https://%s/api/rest_v1/page/summary/%s", host, url.PathEscape(strings.ReplaceAll(q, " ", "_")))
-		body, _, err := utils.HTTPGetBytes(ctx, u, nil)
-		if err != nil {
-			continue
-		}
-		var res struct {
-			Title       string `json:"title"`
-			Extract     string `json:"extract"`
-			ContentURLs struct {
-				Desktop struct{ Page string } `json:"desktop"`
-			} `json:"content_urls"`
-		}
-		if json.Unmarshal(body, &res) == nil && res.Extract != "" {
-			ext := res.Extract
-			if len(ext) > 900 {
-				ext = ext[:900] + "..."
+		title, ext, pageURL, ok := fetchWikiSummary(ctx, host, q)
+		if !ok {
+			// Fallback: case-insensitive search API to resolve exact Wikipedia title
+			searchURL := fmt.Sprintf("https://%s/w/api.php?action=query&list=search&srsearch=%s&srlimit=1&format=json", host, url.QueryEscape(q))
+			if sBody, _, err := utils.HTTPGetBytes(ctx, searchURL, nil); err == nil {
+				var sr struct {
+					Query struct {
+						Search []struct {
+							Title string `json:"title"`
+						} `json:"search"`
+					} `json:"query"`
+				}
+				if json.Unmarshal(sBody, &sr) == nil && len(sr.Query.Search) > 0 {
+					title, ext, pageURL, ok = fetchWikiSummary(ctx, host, sr.Query.Search[0].Title)
+				}
 			}
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("📚 *Wikipedia: %s*\n\n%s\n\n🔗 %s", res.Title, ext, res.ContentURLs.Desktop.Page))
+		}
+		if ok {
+			ext = utils.TruncateRunes(ext, 900, "...")
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("📚 *Wikipedia: %s*\n\n%s\n\n🔗 %s", title, ext, pageURL))
 			return
 		}
 	}
@@ -299,12 +320,15 @@ func cmdSSWeb(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	imgBytes, _, err := utils.HTTPGetBytes(ctx, "https://image.thum.io/get/width/1280/crop/720/noanimate/"+rawURL, nil)
+	imgBytes, ct, err := utils.HTTPGetBytes(ctx, "https://image.thum.io/get/width/1280/crop/720/noanimate/"+rawURL, nil)
 	if err != nil || len(imgBytes) < 1024 {
 		utils.SendReply(client, msg.Info.Chat, "❌ Could not capture screenshot of "+rawURL)
 		return
 	}
-	_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, "image/png", "📸 *Screenshot:* "+rawURL)
+	if !strings.HasPrefix(ct, "image/") {
+		ct = "image/png"
+	}
+	_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, ct, "📸 *Screenshot:* "+rawURL)
 }
 
 func cmdNulis(client *whatsmeow.Client, msg *events.Message, args []string) {

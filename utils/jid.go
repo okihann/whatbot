@@ -17,11 +17,18 @@ func NormalizeJID(jid waTypes.JID) string {
 }
 
 // NormalizeTarget normalizes an automation target string ("all" or a phone
-// number with optional +, spaces, or dashes).
+// number with optional @, JID server/device suffix, +, spaces, or dashes).
 func NormalizeTarget(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if strings.EqualFold(trimmed, "all") {
 		return "all"
+	}
+	trimmed = strings.TrimPrefix(trimmed, "@")
+	if idx := strings.Index(trimmed, "@"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if idx := strings.Index(trimmed, ":"); idx >= 0 {
+		trimmed = trimmed[:idx]
 	}
 	replacer := strings.NewReplacer("+", "", "-", "", " ", "", "(", "", ")", "")
 	return replacer.Replace(trimmed)

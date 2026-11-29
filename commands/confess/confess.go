@@ -86,9 +86,7 @@ func cmdConfess(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "confess.usage"))
 		return
 	}
-	if len(body) > 1500 {
-		body = body[:1500]
-	}
+	body = utils.TruncateRunes(body, 1500, "")
 	alias := "Anonim"
 	if i18n.ResolveLang(client, msg) == i18n.LangEN {
 		alias = "Anonymous"
@@ -321,10 +319,7 @@ func cmdConfessInbox(client *whatsmeow.Client, msg *events.Message, args []strin
 		if r.SenderJID == uid {
 			role = "Terkirim / Sent"
 		}
-		preview := r.Message
-		if len(preview) > 50 {
-			preview = preview[:50] + "..."
-		}
+		preview := utils.TruncateRunes(r.Message, 50, "...")
 		fmt.Fprintf(&b, "• `#%s` [%s | %s] — *%s*: _%s_\n", r.ID, role, r.Status, r.Alias, preview)
 	}
 	utils.SendReply(client, msg.Info.Chat, strings.TrimSpace(b.String()))

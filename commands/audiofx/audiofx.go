@@ -117,7 +117,7 @@ func cmdAudioEffect(client *whatsmeow.Client, msg *events.Message, args []string
 	outPath := filepath.Join(tmpDir, "out.mp3")
 	_ = os.WriteFile(inPath, data, 0600)
 
-	cmd := exec.CommandContext(ctx, ffPath, "-y", "-i", inPath, "-vn", "-af", filter, "-c:a", "libmp3lame", "-b:a", "128k", outPath)
+	cmd := exec.CommandContext(ctx, ffPath, "-y", "-i", inPath, "-vn", "-af", filter, "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", outPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Audio filter failed: %v\n%s", err, string(out)))
 		return

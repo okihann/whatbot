@@ -232,10 +232,7 @@ func cmdPastebin(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "❌ Pastebin fetch failed: "+err.Error())
 		return
 	}
-	txt := string(data)
-	if len(txt) > 3500 {
-		txt = txt[:3500] + "\n...(truncated)"
-	}
+	txt := utils.TruncateRunes(string(data), 3500, "\n...(truncated)")
 	utils.SendReply(client, msg.Info.Chat, "📋 *Pastebin (`"+id+"`):*\n```\n"+txt+"\n```")
 }
 
@@ -265,10 +262,7 @@ func cmdGist(client *whatsmeow.Client, msg *events.Message, args []string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "🐙 *GitHub Gist:* %s\n\n", resp.Description)
 	for _, f := range resp.Files {
-		content := f.Content
-		if len(content) > 1500 {
-			content = content[:1500] + "\n...(truncated)"
-		}
+		content := utils.TruncateRunes(f.Content, 1500, "\n...(truncated)")
 		fmt.Fprintf(&b, "*%s*\n```\n%s\n```\n", f.Filename, content)
 		if b.Len() > 3500 {
 			break

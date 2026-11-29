@@ -310,12 +310,15 @@ func cmdMeme(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "⚠️ Skipped NSFW or empty meme — try `.meme` again!")
 		return
 	}
-	imgBytes, _, err := utils.HTTPGetBytes(ctx, res.URL, nil)
-	if err != nil {
+	imgBytes, ct, err := utils.HTTPGetBytes(ctx, res.URL, nil)
+	if err != nil || len(imgBytes) == 0 {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed downloading meme image.")
 		return
 	}
-	_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, "image/jpeg", fmt.Sprintf("😂 *%s*\n_r/%s_", res.Title, res.Subreddit))
+	if !strings.HasPrefix(ct, "image/") {
+		ct = "image/jpeg"
+	}
+	_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, ct, fmt.Sprintf("😂 *%s*\n_r/%s_", res.Title, res.Subreddit))
 }
 
 func cmdPPCP(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -326,6 +329,7 @@ func cmdPPCP(client *whatsmeow.Client, msg *events.Message, args []string) {
 		"https://api.waifu.pics/sfw/neko",
 	}
 	labels := []string{"💑 *Couple PFP (1/2)*", "💑 *Couple PFP (2/2)*"}
+	sent := 0
 	for i, ep := range endpoints {
 		body, _, err := utils.HTTPGetBytes(ctx, ep, nil)
 		if err != nil {
@@ -335,10 +339,18 @@ func cmdPPCP(client *whatsmeow.Client, msg *events.Message, args []string) {
 			URL string `json:"url"`
 		}
 		if json.Unmarshal(body, &res) == nil && res.URL != "" {
-			if img, _, err := utils.HTTPGetBytes(ctx, res.URL, nil); err == nil {
-				_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, img, "image/jpeg", labels[i])
+			if img, ct, err := utils.HTTPGetBytes(ctx, res.URL, nil); err == nil && len(img) > 0 {
+				if !strings.HasPrefix(ct, "image/") {
+					ct = "image/jpeg"
+				}
+				if _, sendErr := utils.SendImageData(ctx, client, msg.Info.Chat, img, ct, labels[i]); sendErr == nil {
+					sent++
+				}
 			}
 		}
+	}
+	if sent == 0 {
+		utils.SendReply(client, msg.Info.Chat, "❌ Could not fetch couple profile pictures right now. Try `.ppcp` again later.")
 	}
 }
 

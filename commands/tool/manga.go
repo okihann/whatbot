@@ -69,10 +69,7 @@ func executeManga(client *whatsmeow.Client, msg *events.Message, args []string) 
 	caption += fmt.Sprintf("📌 *Status:* %s\n", m.Status)
 	caption += fmt.Sprintf("📑 *Chapters:* %d | *Volumes:* %d\n\n", m.Chapters, m.Volumes)
 
-	synopsis := m.Synopsis
-	if len(synopsis) > 500 {
-		synopsis = synopsis[:500] + "..."
-	}
+	synopsis := utils.TruncateRunes(m.Synopsis, 500, "...")
 	caption += fmt.Sprintf("📝 *Synopsis:*\n%s", synopsis)
 
 	// In utils, you can add a generic SendImageFromURL if you want to send the cover,

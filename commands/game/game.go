@@ -33,6 +33,7 @@ type riddle struct {
 type activeGame struct {
 	Kind      string
 	Answer    string
+	Answers   []string
 	Hint      string
 	Points    int64
 	ExpiresAt time.Time
@@ -654,10 +655,19 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		return true
 
 	default:
-		if g.Answer != "" && lower == g.Answer {
+		matched := g.Answer != "" && lower == g.Answer
+		if !matched && len(g.Answers) > 0 {
+			for _, a := range g.Answers {
+				if lower == a {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			endSession(msg)
 			recordWin(client, msg, g.Kind, g.Points)
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎉 *Correct!* Answer: *%s*\n🏆 *%s* earned `+%d` points & coins!", g.Answer, msg.Info.PushName, g.Points))
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎉 *Correct!* Answer: *%s*\n🏆 *%s* earned `+%d` points & coins!", lower, msg.Info.PushName, g.Points))
 			return true
 		}
 	}

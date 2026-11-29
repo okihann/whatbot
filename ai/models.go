@@ -130,11 +130,94 @@ func RefreshModels() {
 
 func GetCachedModel(prefixedModelName string) (CachedModel, error) {
 	cacheMu.RLock()
+	cached, exists := modelCache[prefixedModelName]
+	cacheMu.RUnlock()
+	if exists {
+		return cached, nil
+	}
+	// Fallback: if the caller explicitly specified "provider/model" and that
+	// provider is configured in AppConfig, allow direct dispatch even before
+	// /models discovery has populated modelCache.
+	for i := range AppConfig.Providers {
+		p := &AppConfig.Providers[i]
+		prefix := p.Name + "/"
+		if len(prefixedModelName) > len(prefix) && prefixedModelName[:len(prefix)] == prefix && len(p.APIKeys) > 0 {
+			return CachedModel{
+				Provider: p,
+				ActualID: prefixedModelName[len(prefix):],
+			}, nil
+		}
+	}
+	return CachedModel{}, fmt.Errorf("model '%s' not found. Check /models for available prefixed names", prefixedModelName)
+}
+
+// GetDefaultModel returns the best available cached model name (e.g.
+// "groq/llama-3.3-70b-versatile" or "gemini/gemini-2.0-flash"), refreshing the
+// model cache once if it is empty and providers are configured.
+func GetDefaultModel() string {
+	cacheMu.RLock()
+	empty := len(modelCache) == 0
+	cacheMu.RUnlock()
+
+	if empty && len(AppConfig.Providers) > 0 {
+		RefreshModels()
+	}
+
+	cacheMu.RLock()
 	defer cacheMu.RUnlock()
 
-	cached, exists := modelCache[prefixedModelName]
-	if !exists {
-		return CachedModel{}, fmt.Errorf("model '%s' not found. Check /models for available prefixed names", prefixedModelName)
+	if len(modelCache) > 0 {
+		preferred := []string{"gemini-2.0-flash", "gpt-4o-mini", "llama-3.3-70b", "deepseek", "llama-3.1", "gemini"}
+		for _, kw := range preferred {
+			for k := range modelCache {
+				if containsFold(k, kw) {
+					return k
+				}
+			}
+		}
+		for k := range modelCache {
+			return k
+		}
 	}
-	return cached, nil
+
+	for _, p := range AppConfig.Providers {
+		if len(p.APIKeys) == 0 {
+			continue
+		}
+		switch p.Name {
+		case "gemini":
+			return p.Name + "/gemini-2.0-flash"
+		case "groq":
+			return p.Name + "/llama-3.3-70b-versatile"
+		default:
+			return p.Name + "/gpt-4o-mini"
+		}
+	}
+	return ""
+}
+
+func containsFold(s, sub string) bool {
+	if len(sub) > len(s) {
+		return false
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			a, b := s[i+j], sub[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }

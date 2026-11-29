@@ -96,10 +96,7 @@ func cmdRandomAnime(client *whatsmeow.Client, msg *events.Message, args []string
 		return
 	}
 	d := res.Data
-	syn := strings.TrimSpace(d.Synopsis)
-	if len(syn) > 400 {
-		syn = syn[:400] + "..."
-	}
+	syn := utils.TruncateRunes(strings.TrimSpace(d.Synopsis), 400, "...")
 	caption := fmt.Sprintf(
 		"🎲 *Random Anime*\n\n• *Title:* %s\n• *Type:* %s (%d eps)\n• *Score:* %.2f\n• *Status:* %s\n• *Link:* %s\n\n%s",
 		d.Title, d.Type, d.Episodes, d.Score, d.Status, d.URL, syn,

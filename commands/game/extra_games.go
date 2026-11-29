@@ -104,16 +104,22 @@ func init() {
 
 func cmdFamily100(client *whatsmeow.Client, msg *events.Message, args []string) {
 	item := family100Bank[rand.Intn(len(family100Bank))]
+	answers := make([]string, len(item.Answers))
+	for i, a := range item.Answers {
+		answers[i] = strings.ToLower(a)
+	}
+	firstRunes := []rune(item.Answers[0])
 	startSession(msg, &activeGame{
 		Kind:      "family100",
-		Answer:    strings.ToLower(item.Answers[0]),
-		Hint:      fmt.Sprintf("Jawaban teratas diawali '%c' (%d huruf)", item.Answers[0][0], len(item.Answers[0])),
+		Answer:    answers[0],
+		Answers:   answers,
+		Hint:      fmt.Sprintf("Salah satu jawaban teratas diawali '%s' (%d karakter) — ada %d jawaban survey yang diterima!", string(firstRunes[:1]), len(firstRunes), len(answers)),
 		Points:    35,
 		ExpiresAt: time.Now().Add(90 * time.Second),
 	})
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
-		"🎯 *FAMILY 100* (+35 pts)\n\n*Pertanyaan:* %s\n*Jawaban #1 Survey:* %d huruf (diawali `%c`)\n\n_Balas langsung jawaban teratas survey, atau ketik `.hint` / `.nyerah` (90 detik)._",
-		item.Question, len(item.Answers[0]), item.Answers[0][0],
+		"🎯 *FAMILY 100* (+35 pts)\n\n*Pertanyaan:* %s\n*Jumlah Jawaban Survey:* `%d` jawaban teratas diterima (jawaban #1: `%d` karakter, diawali `%s`)\n\n_Balas langsung salah satu jawaban survey, atau ketik `.hint` / `.nyerah` (90 detik)._",
+		item.Question, len(answers), len(firstRunes), string(firstRunes[:1]),
 	))
 }
 
@@ -141,6 +147,10 @@ func cmdGameGiveUp(client *whatsmeow.Client, msg *events.Message, args []string)
 	gamesMu.Unlock()
 	if !ok || g == nil {
 		utils.SendReply(client, msg.Info.Chat, "ℹ️ Tidak ada game aktif di chat ini.")
+		return
+	}
+	if len(g.Answers) > 1 {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🏳️ Menyerah! Jawaban survey: *%s*", strings.Join(g.Answers, "*, *")))
 		return
 	}
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🏳️ Menyerah! Jawaban yang benar: *%s*", g.Answer))

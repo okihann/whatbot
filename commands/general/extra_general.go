@@ -39,16 +39,7 @@ func cmdAskAI(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "⚠️ No AI provider configured in `.env` yet (set `OPENAI_BASE_URL` / `GEMINI_BASE_URL` etc.).")
 		return
 	}
-	var modelName string
-	for _, p := range ai.AppConfig.Providers {
-		if len(p.APIKeys) > 0 {
-			modelName = p.Name + "/gpt-4o-mini"
-			if strings.EqualFold(p.Name, "gemini") {
-				modelName = p.Name + "/gemini-2.0-flash"
-			}
-			break
-		}
-	}
+	modelName := ai.GetDefaultModel()
 	if modelName == "" {
 		utils.SendReply(client, msg.Info.Chat, "⚠️ No AI API keys found in `.env`.")
 		return
@@ -72,17 +63,23 @@ func cmdAskAI(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 func cmdTransfer(client *whatsmeow.Client, msg *events.Message, args []string) {
 	fields := strings.Fields(strings.Join(args, " "))
-	if len(fields) < 2 {
-		utils.SendReply(client, msg.Info.Chat, "💸 Usage: `.transfer @user <amount>` or `.transfer 628xxx <amount>`")
+	if len(fields) == 0 {
+		utils.SendReply(client, msg.Info.Chat, "💸 Usage: `.transfer @user <amount>` or `.transfer 628xxx <amount>` (or reply with `.transfer <amount>`)")
 		return
 	}
 	var targetPhone string
-	if ctxInfo := utils.ExtractContextInfo(msg.Message); ctxInfo != nil && len(ctxInfo.GetMentionedJID()) > 0 {
-		if j, err := waTypes.ParseJID(ctxInfo.GetMentionedJID()[0]); err == nil {
-			targetPhone = utils.ResolvePhoneNumber(client, j, waTypes.EmptyJID)
+	if ctxInfo := utils.ExtractContextInfo(msg.Message); ctxInfo != nil {
+		if len(ctxInfo.GetMentionedJID()) > 0 {
+			if j, err := waTypes.ParseJID(ctxInfo.GetMentionedJID()[0]); err == nil {
+				targetPhone = utils.ResolvePhoneNumber(client, j, waTypes.EmptyJID)
+			}
+		} else if p := ctxInfo.GetParticipant(); p != "" {
+			if j, err := waTypes.ParseJID(p); err == nil {
+				targetPhone = utils.ResolvePhoneNumber(client, j, waTypes.EmptyJID)
+			}
 		}
 	}
-	if targetPhone == "" {
+	if targetPhone == "" && len(fields) >= 2 {
 		targetPhone = utils.NormalizeTarget(fields[0])
 	}
 	amt, err := strconv.ParseInt(fields[len(fields)-1], 10, 64)

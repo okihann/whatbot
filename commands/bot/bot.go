@@ -481,11 +481,12 @@ func cmdStatusPost(client *whatsmeow.Client, msg *events.Message, args []string)
 
 	quoted := utils.ExtractQuotedOrOwnMessage(msg)
 	if quoted != nil && (quoted.GetImageMessage() != nil || quoted.GetVideoMessage() != nil) {
-		data, _, mimeType, err := utils.DownloadMedia(ctx, client, quoted)
+		data, _, _, err := utils.DownloadMedia(ctx, client, quoted)
 		if err != nil {
 			utils.SendReply(client, msg.Info.Chat, "❌ Failed to download media: "+err.Error())
 			return
 		}
+		mimeType := utils.MediaMIME(quoted, data)
 		var statusMsg *waE2E.Message
 		if quoted.GetImageMessage() != nil {
 			up, upErr := client.Upload(ctx, data, whatsmeow.MediaImage)
@@ -493,7 +494,7 @@ func cmdStatusPost(client *whatsmeow.Client, msg *events.Message, args []string)
 				utils.SendReply(client, msg.Info.Chat, "❌ Status upload failed: "+upErr.Error())
 				return
 			}
-			if mimeType == "" {
+			if !strings.HasPrefix(mimeType, "image/") {
 				mimeType = "image/jpeg"
 			}
 			statusMsg = &waE2E.Message{

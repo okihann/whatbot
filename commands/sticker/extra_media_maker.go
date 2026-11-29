@@ -205,7 +205,7 @@ func cmdToVN(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed downloading media: "+err.Error())
 		return
 	}
-	oggBytes, dur, err := utils.ConvertToStickerOpus(data, 180)
+	oggBytes, dur, err := utils.ConvertToOpus(data, 180)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Voice note conversion failed: "+err.Error())
 		return
@@ -221,11 +221,12 @@ func cmdToViewOnce(client *whatsmeow.Client, msg *events.Message, args []string)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	data, _, mimeType, err := utils.DownloadMedia(ctx, client, target)
+	data, _, _, err := utils.DownloadMedia(ctx, client, target)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed downloading media: "+err.Error())
 		return
 	}
+	mimeType := utils.MediaMIME(target, data)
 	caption := strings.TrimSpace(strings.Join(args, " "))
 	if target.GetImageMessage() != nil {
 		up, err := client.Upload(ctx, data, whatsmeow.MediaImage)
@@ -233,7 +234,7 @@ func cmdToViewOnce(client *whatsmeow.Client, msg *events.Message, args []string)
 			utils.SendReply(client, msg.Info.Chat, "❌ Upload failed: "+err.Error())
 			return
 		}
-		if mimeType == "" {
+		if !strings.HasPrefix(mimeType, "image/") {
 			mimeType = "image/jpeg"
 		}
 		out := &waE2E.Message{
@@ -261,7 +262,7 @@ func cmdToViewOnce(client *whatsmeow.Client, msg *events.Message, args []string)
 		utils.SendReply(client, msg.Info.Chat, "❌ Upload failed: "+err.Error())
 		return
 	}
-	if mimeType == "" {
+	if !strings.HasPrefix(mimeType, "video/") {
 		mimeType = "video/mp4"
 	}
 	out := &waE2E.Message{
@@ -388,7 +389,7 @@ func renderTextCardPNG(text string, bg, fg color.RGBA, scale int) []byte {
 	}
 	var lines []string
 	for _, w := range strings.Fields(text) {
-		if len(lines) == 0 || len(lines[len(lines)-1])+len(w)+1 > maxChars {
+		if len(lines) == 0 || len([]rune(lines[len(lines)-1]))+len([]rune(w))+1 > maxChars {
 			lines = append(lines, w)
 		} else {
 			lines[len(lines)-1] += " " + w
@@ -402,7 +403,7 @@ func renderTextCardPNG(text string, bg, fg color.RGBA, scale int) []byte {
 	totalH := len(lines) * 16
 	startY := (smallSize-totalH)/2 + 12
 	for i, line := range lines {
-		wPx := len(line) * 7
+		wPx := len([]rune(line)) * 7
 		x := (smallSize - wPx) / 2
 		if x < 4 {
 			x = 4
@@ -529,12 +530,22 @@ func cmdSWM(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed downloading media: "+err.Error())
 		return
 	}
-	webp, err := utils.ConvertImageToWebP(data, false, pack, author)
-	if err != nil {
-		utils.SendReply(client, msg.Info.Chat, "❌ Failed applying watermark: "+err.Error())
-		return
+	var webp []byte
+	isAnimated := false
+	if stk := target.GetStickerMessage(); stk != nil && len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		// Inject EXIF directly into the WebP container so animated & static stickers
+		// keep every frame and alpha channel intact without re-encoding.
+		exif := utils.BuildStickerEXIF(pack, author, []string{"✨"})
+		webp = utils.InjectWebPEXIF(data, exif)
+		isAnimated = stk.GetIsAnimated()
+	} else {
+		webp, err = utils.ConvertImageToWebP(data, false, pack, author)
+		if err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed applying watermark: "+err.Error())
+			return
+		}
 	}
-	_, _ = utils.SendSticker(ctx, client, msg.Info.Chat, webp, target.GetStickerMessage().GetIsAnimated(), msg)
+	_, _ = utils.SendSticker(ctx, client, msg.Info.Chat, webp, isAnimated, msg)
 }
 
 func cmdSetWM(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -587,10 +598,8 @@ func cmdHartaTahta(client *whatsmeow.Client, msg *events.Message, args []string)
 	}
 	lines := []string{"HARTA", "TAHTA", name}
 	for i, line := range lines {
-		if len(line) > 13 {
-			line = line[:13]
-		}
-		x := (smallW - len(line)*7) / 2
+		line = utils.TruncateRunes(line, 13, "")
+		x := (smallW - len([]rune(line))*7) / 2
 		if x < 2 {
 			x = 2
 		}
@@ -642,7 +651,7 @@ func cmdFakeReply(client *whatsmeow.Client, msg *events.Message, args []string) 
 		utils.SendReply(client, msg.Info.Chat, "💬 Usage: `.fakereply Name | Message text`")
 		return
 	}
-	name := strings.TrimSpace(parts[0])
+	name := utils.TruncateRunes(strings.TrimSpace(parts[0]), 32, "")
 	body := strings.TrimSpace(parts[1])
 	const W, H = 760, 260
 	img := image.NewRGBA(image.Rect(0, 0, W, H))
@@ -675,14 +684,16 @@ func cmdFakeReply(client *whatsmeow.Client, msg *events.Message, args []string) 
 	dn := &font.Drawer{Dst: small, Src: image.NewUniform(nameCol), Face: basicfont.Face7x13, Dot: fixed.P(36, 42)}
 	dn.DrawString(name)
 	dt := &font.Drawer{Dst: small, Src: image.NewUniform(textCol), Face: basicfont.Face7x13, Dot: fixed.P(36, 68)}
-	if len(body) > 44 {
-		dt.DrawString(body[:44])
+	bodyRunes := []rune(body)
+	if len(bodyRunes) > 44 {
+		dt.DrawString(string(bodyRunes[:44]))
 		dt.Dot = fixed.P(36, 86)
-		rem := body[44:]
+		rem := bodyRunes[44:]
 		if len(rem) > 44 {
-			rem = rem[:41] + "..."
+			dt.DrawString(string(rem[:41]) + "...")
+		} else {
+			dt.DrawString(string(rem))
 		}
-		dt.DrawString(rem)
 	} else {
 		dt.DrawString(body)
 	}

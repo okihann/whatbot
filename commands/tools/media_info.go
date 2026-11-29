@@ -354,7 +354,7 @@ func cmdToMP3(client *whatsmeow.Client, msg *events.Message, args []string) {
 	inPath := filepath.Join(tmpDir, "in.media")
 	outPath := filepath.Join(tmpDir, "out.mp3")
 	_ = os.WriteFile(inPath, data, 0600)
-	if out, err := exec.CommandContext(ctx, ffPath, "-y", "-i", inPath, "-vn", "-c:a", "libmp3lame", "-b:a", "128k", outPath).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, ffPath, "-y", "-i", inPath, "-vn", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", outPath).CombinedOutput(); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Conversion failed: %v %s", err, string(out)))
 		return
 	}
@@ -393,7 +393,7 @@ func cmdTrim(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 	if target.GetAudioMessage() != nil {
 		outPath := filepath.Join(tmpDir, "out.mp3")
-		if out, err := exec.CommandContext(ctx, ffPath, "-y", "-ss", fields[0], "-to", fields[1], "-i", inPath, "-c:a", "libmp3lame", outPath).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, ffPath, "-y", "-ss", fields[0], "-to", fields[1], "-i", inPath, "-ar", "44100", "-c:a", "libmp3lame", outPath).CombinedOutput(); err != nil {
 			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Trim failed: %v %s", err, string(out)))
 			return
 		}
@@ -463,11 +463,12 @@ func cmdMediaQuality(client *whatsmeow.Client, msg *events.Message, args []strin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	data, _, mimeType, err := utils.DownloadMedia(ctx, client, target)
+	data, _, _, err := utils.DownloadMedia(ctx, client, target)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Download failed.")
 		return
 	}
+	mimeType := utils.MediaMIME(target, data)
 	hasAudio, dur := utils.ProbeMediaStreams(data)
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
 		"🔍 *Media Inspector*\n• MIME: `%s`\n• Size: `%.2f KB`\n• Has Audio Stream: `%v`\n• Duration: `%.2fs`",
@@ -483,19 +484,27 @@ func cmdToDocMsg(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	data, _, mimeType, err := utils.DownloadMedia(ctx, client, target)
+	data, _, _, err := utils.DownloadMedia(ctx, client, target)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Download failed.")
 		return
 	}
+	mimeType := utils.MediaMIME(target, data)
 	name := utils.SanitizeFilename(strings.Join(args, " "))
 	if name == "media" {
 		name = "file.bin"
-		if strings.HasPrefix(mimeType, "image/") {
+		switch {
+		case strings.HasPrefix(mimeType, "image/png"):
+			name = "image.png"
+		case strings.HasPrefix(mimeType, "image/webp"):
+			name = "sticker.webp"
+		case strings.HasPrefix(mimeType, "image/"):
 			name = "image.jpg"
-		} else if strings.HasPrefix(mimeType, "video/") {
+		case strings.HasPrefix(mimeType, "video/"):
 			name = "video.mp4"
-		} else if strings.HasPrefix(mimeType, "audio/") {
+		case strings.HasPrefix(mimeType, "audio/ogg"):
+			name = "audio.ogg"
+		case strings.HasPrefix(mimeType, "audio/"):
 			name = "audio.mp3"
 		}
 	}
@@ -643,9 +652,7 @@ func cmdTTS(client *whatsmeow.Client, msg *events.Message, args []string) {
 		lang = strings.ToLower(parts[0])
 		text = parts[1]
 	}
-	if len(text) > 200 {
-		text = text[:200]
-	}
+	text = utils.TruncateRunes(text, 200, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	ttsURL := fmt.Sprintf("https://translate.google.com/translate_tts?ie=UTF-8&tl=%s&client=tw-ob&q=%s", url.QueryEscape(lang), url.QueryEscape(text))
@@ -654,7 +661,11 @@ func cmdTTS(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "❌ TTS failed.")
 		return
 	}
-	_, _ = utils.SendAudioData(ctx, client, msg.Info.Chat, mp3, "audio/mpeg", 0, true)
+	if ogg, dur, convErr := utils.ConvertToOpus(mp3, 60); convErr == nil && len(ogg) > 0 {
+		_, _ = utils.SendAudioData(ctx, client, msg.Info.Chat, ogg, "audio/ogg; codecs=opus", dur, true)
+		return
+	}
+	_, _ = utils.SendAudioData(ctx, client, msg.Info.Chat, mp3, "audio/mpeg", 0, false)
 }
 
 func cmdUpload(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -665,20 +676,28 @@ func cmdUpload(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	data, _, mimeType, err := utils.DownloadMedia(ctx, client, target)
+	data, _, _, err := utils.DownloadMedia(ctx, client, target)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Download failed.")
 		return
 	}
+	mimeType := utils.MediaMIME(target, data)
 	ext := ".bin"
-	if strings.HasPrefix(mimeType, "image/png") {
+	switch {
+	case strings.HasPrefix(mimeType, "image/png"):
 		ext = ".png"
-	} else if strings.HasPrefix(mimeType, "image/") {
+	case strings.HasPrefix(mimeType, "image/webp"):
+		ext = ".webp"
+	case strings.HasPrefix(mimeType, "image/"):
 		ext = ".jpg"
-	} else if strings.HasPrefix(mimeType, "video/") {
+	case strings.HasPrefix(mimeType, "video/"):
 		ext = ".mp4"
-	} else if strings.HasPrefix(mimeType, "audio/") {
+	case strings.HasPrefix(mimeType, "audio/ogg"):
+		ext = ".ogg"
+	case strings.HasPrefix(mimeType, "audio/"):
 		ext = ".mp3"
+	case strings.HasPrefix(mimeType, "application/pdf"):
+		ext = ".pdf"
 	}
 	link, err := utils.UploadToLitterbox(data, "nopebot"+ext)
 	if err != nil {

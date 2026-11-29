@@ -131,7 +131,8 @@ var builtinCommandAliases = map[string][]string{
 	"anti-delete":   {"antidelete", "antideletepc"},
 	"antivo":        {"antiviewonce"},
 	"antibug":       {"antivirtex"},
-	"attendance":    {"absen", "mulaiabsen", "cekabsen", "delabsen"},
+	"attendance":    {"mulaiabsen", "cekabsen", "delabsen"},
+	"present":       {"absen"},
 	"unpinmsg":      {"unpin"},
 	"joinreq":       {"reqjoin"},
 	"schedulegroup": {"groupschedule"},
@@ -145,6 +146,26 @@ var builtinCommandAliases = map[string][]string{
 	"badword":       {"antibadword", "addbadword", "delbadword", "listbadword"},
 	"autorespon":    {"addrespon", "delrespon", "listrespon", "resetrespon"},
 	"leavegroup":    {"leave"},
+}
+
+// builtinSubcommandAliases automatically prepends the implied subcommand token
+// when an action-specific alias (e.g. .dbase64, .addbadword, .mulaiabsen) is
+// invoked directly.
+var builtinSubcommandAliases = map[string]string{
+	"ebase64":     "enc",
+	"dbase64":     "dec",
+	"ehex":        "enc",
+	"dhex":        "dec",
+	"mulaiabsen":  "start",
+	"cekabsen":    "list",
+	"delabsen":    "clear",
+	"addbadword":  "add",
+	"delbadword":  "del",
+	"listbadword": "list",
+	"addrespon":   "add",
+	"delrespon":   "del",
+	"listrespon":  "list",
+	"resetrespon": "clear",
 }
 
 // RegisterCommand adds a new command (and any lowercase aliases) to the registry,
@@ -385,6 +406,13 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 	cmd, ok := Commands[commandName]
 	if !ok {
 		return
+	}
+	if sub, hasSub := builtinSubcommandAliases[commandName]; hasSub {
+		if len(args) == 0 {
+			args = []string{sub}
+		} else {
+			args = []string{sub + " " + strings.Join(args, " ")}
+		}
 	}
 
 	// Owner check

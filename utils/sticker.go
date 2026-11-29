@@ -367,6 +367,18 @@ func ConvertToStickerOpus(srcData []byte, maxSeconds int) ([]byte, uint32, error
 	if maxSeconds <= 0 || maxSeconds > 25 {
 		maxSeconds = 10
 	}
+	return ConvertToOpus(srcData, maxSeconds)
+}
+
+// ConvertToOpus encodes audio (or a video's audio track) into WhatsApp-ready
+// OGG/Opus (48kHz mono) suitable for voice notes (PTT) up to maxSeconds.
+func ConvertToOpus(srcData []byte, maxSeconds int) ([]byte, uint32, error) {
+	if maxSeconds <= 0 {
+		maxSeconds = 300
+	}
+	if maxSeconds > 600 {
+		maxSeconds = 600
+	}
 
 	ffmpegPath, cleanup, err := GetFFmpegPath()
 	if err != nil {

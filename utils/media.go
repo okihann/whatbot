@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -256,6 +257,56 @@ func MediaCaption(msg *waE2E.Message) string {
 	default:
 		return ""
 	}
+}
+
+// MediaMIME returns the MIME type declared by a WhatsApp media message, falling
+// back to sniffing the downloaded bytes when the protobuf field is absent.
+func MediaMIME(msg *waE2E.Message, data []byte) string {
+	if core := UnwrapMessage(msg); core != nil {
+		var m string
+		switch {
+		case core.ImageMessage != nil:
+			m = core.ImageMessage.GetMimetype()
+		case core.InstantImageMessage != nil:
+			m = core.InstantImageMessage.GetMimetype()
+		case core.VideoMessage != nil:
+			m = core.VideoMessage.GetMimetype()
+		case core.PtvMessage != nil:
+			m = core.PtvMessage.GetMimetype()
+		case core.AudioMessage != nil:
+			m = core.AudioMessage.GetMimetype()
+		case core.StickerMessage != nil:
+			m = core.StickerMessage.GetMimetype()
+		case core.DocumentMessage != nil:
+			m = core.DocumentMessage.GetMimetype()
+		}
+		if m = strings.TrimSpace(m); m != "" {
+			return m
+		}
+	}
+	if len(data) > 0 {
+		if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+			return "image/webp"
+		}
+		if len(data) >= 8 && string(data[4:8]) == "ftyp" {
+			return "video/mp4"
+		}
+		return http.DetectContentType(data)
+	}
+	return "application/octet-stream"
+}
+
+// TruncateRunes safely truncates a UTF-8 string to at most max runes without
+// splitting multi-byte characters or emoji.
+func TruncateRunes(s string, max int, suffix string) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + suffix
 }
 
 // MediaTypeForMessage returns the whatsmeow MediaType for uploading the given

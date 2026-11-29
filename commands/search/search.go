@@ -134,10 +134,7 @@ func cmdLyric(client *whatsmeow.Client, msg *events.Message, args []string) {
 		return
 	}
 	r := results[0]
-	txt := strings.TrimSpace(r.PlainLyrics)
-	if len(txt) > 3400 {
-		txt = txt[:3400] + "\n...(truncated)"
-	}
+	txt := utils.TruncateRunes(strings.TrimSpace(r.PlainLyrics), 3400, "\n...(truncated)")
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎵 *%s* — _%s_\n\n%s", r.TrackName, r.ArtistName, txt))
 }
 

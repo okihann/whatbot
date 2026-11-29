@@ -100,10 +100,7 @@ func cmdAniList(client *whatsmeow.Client, msg *events.Message, args []string) {
 		return
 	}
 	m := res.Data.Media
-	desc := regexp.MustCompile(`<[^>]+>`).ReplaceAllString(html.UnescapeString(m.Description), "")
-	if len(desc) > 500 {
-		desc = desc[:500] + "..."
-	}
+	desc := utils.TruncateRunes(regexp.MustCompile(`<[^>]+>`).ReplaceAllString(html.UnescapeString(m.Description), ""), 500, "...")
 	caption := fmt.Sprintf(
 		"🌸 *%s* (%d)\n• Score: `%d/100` | Episodes: `%d` | Status: `%s`\n• Genres: %s\n• Link: %s\n\n%s",
 		m.Title.Romaji, m.SeasonYear, m.AverageScore, m.Episodes, m.Status, strings.Join(m.Genres, ", "), m.SiteURL, desc,
@@ -145,10 +142,7 @@ func cmdMAL(client *whatsmeow.Client, msg *events.Message, args []string) {
 		return
 	}
 	a := resp.Data[0]
-	syn := a.Synopsis
-	if len(syn) > 500 {
-		syn = syn[:500] + "..."
-	}
+	syn := utils.TruncateRunes(a.Synopsis, 500, "...")
 	caption := fmt.Sprintf("🌸 *%s*\n• Score: `%.2f` | Episodes: `%d` | Status: `%s`\n• MAL: %s\n\n%s", a.Title, a.Score, a.Episodes, a.Status, a.URL, syn)
 	if a.Images.JPG.ImageURL != "" {
 		if img, ct, err := utils.DownloadHTTPBytes(ctx, a.Images.JPG.ImageURL, nil); err == nil {
@@ -186,10 +180,7 @@ func cmdCharacter(client *whatsmeow.Client, msg *events.Message, args []string) 
 		return
 	}
 	c := resp.Data[0]
-	about := c.About
-	if len(about) > 500 {
-		about = about[:500] + "..."
-	}
+	about := utils.TruncateRunes(c.About, 500, "...")
 	caption := fmt.Sprintf("✨ *%s* (%s)\n• Favorites: `%d`\n• MAL: %s\n\n%s", c.Name, c.NameKanji, c.Favorites, c.URL, about)
 	if c.Images.JPG.ImageURL != "" {
 		if img, ct, err := utils.DownloadHTTPBytes(ctx, c.Images.JPG.ImageURL, nil); err == nil {

@@ -179,7 +179,11 @@ func cmdEmojiMix(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	cp1 := emojiToCodepoints(parts[0])
 	cp2 := emojiToCodepoints(parts[1])
-	dates := []string{"20231113", "20230301", "20220823", "20210831", "20201001"}
+	dates := []string{
+		"20240530", "20240219", "20231128", "20231113", "20230803",
+		"20230418", "20230301", "20221101", "20220823", "20220506",
+		"20210831", "20210521", "20210218", "20201001",
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -279,6 +283,10 @@ func cmdToImage(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed to download sticker.")
 		return
 	}
+	if pngBytes, err := utils.WebPToPNG(data); err == nil && len(pngBytes) > 0 {
+		_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, pngBytes, "image/png", "🖼️ Sticker → Image")
+		return
+	}
 	ffPath, cleanup, err := utils.GetFFmpegPath()
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ FFmpeg unavailable.")
@@ -304,31 +312,18 @@ func cmdToVideo(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "↩️ Reply to an animated sticker with `.tovideo` / `.togif`.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	data, _, _, err := utils.DownloadMedia(ctx, client, target)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed to download sticker.")
 		return
 	}
-	ffPath, cleanup, err := utils.GetFFmpegPath()
+	mp4Bytes, secs, thumb, err := utils.WebPToMP4(ctx, data)
 	if err != nil {
-		utils.SendReply(client, msg.Info.Chat, "❌ FFmpeg unavailable.")
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Conversion failed: %v", err))
 		return
 	}
-	defer cleanup()
-	tmpDir, _ := os.MkdirTemp("", "nopebot-tovid-*")
-	defer os.RemoveAll(tmpDir)
-	inPath := filepath.Join(tmpDir, "in.webp")
-	outPath := filepath.Join(tmpDir, "out.mp4")
-	_ = os.WriteFile(inPath, data, 0600)
-	cmd := exec.Command(ffPath, "-y", "-i", inPath, "-movflags", "faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", outPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Conversion failed: %v\n%s", err, string(out)))
-		return
-	}
-	mp4Bytes, _ := os.ReadFile(outPath)
-	thumb, secs := utils.ExtractVideoMeta(outPath)
 	_, _ = utils.SendVideoData(ctx, client, msg.Info.Chat, mp4Bytes, "🎞️ Sticker → Video", secs, thumb)
 }
 

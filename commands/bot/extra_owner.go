@@ -177,11 +177,15 @@ func cmdPublicMode(client *whatsmeow.Client, msg *events.Message, args []string)
 func cmdAdjustCoins(sign int64) func(*whatsmeow.Client, *events.Message, []string) {
 	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
 		fields := strings.Fields(strings.Join(args, " "))
-		if len(fields) < 2 {
-			utils.SendReply(client, msg.Info.Chat, "Usage: `.addpoint <phone|@user> <amount>` / `.delpoint <phone|@user> <amount>`")
+		if len(fields) == 0 {
+			utils.SendReply(client, msg.Info.Chat, "Usage: `.addpoint <phone|@user> <amount>` / `.delpoint <phone|@user> <amount>` (or reply with `<amount>`)")
 			return
 		}
-		target := resolveOwnerCmdTarget(client, msg, fields[0])
+		rawTarget := ""
+		if len(fields) >= 2 {
+			rawTarget = fields[0]
+		}
+		target := resolveOwnerCmdTarget(client, msg, rawTarget)
 		amt, err := strconv.ParseInt(fields[len(fields)-1], 10, 64)
 		if target == "" || err != nil || amt <= 0 {
 			utils.SendReply(client, msg.Info.Chat, "❌ Invalid target or amount.")
@@ -215,11 +219,15 @@ func cmdResetCoins(client *whatsmeow.Client, msg *events.Message, args []string)
 func cmdAdjustXP(sign int64) func(*whatsmeow.Client, *events.Message, []string) {
 	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
 		fields := strings.Fields(strings.Join(args, " "))
-		if len(fields) < 2 {
-			utils.SendReply(client, msg.Info.Chat, "Usage: `.addexp <phone|@user> <xp>` / `.delexp <phone|@user> <xp>`")
+		if len(fields) == 0 {
+			utils.SendReply(client, msg.Info.Chat, "Usage: `.addexp <phone|@user> <xp>` / `.delexp <phone|@user> <xp>` (or reply with `<xp>`)")
 			return
 		}
-		target := resolveOwnerCmdTarget(client, msg, fields[0])
+		rawTarget := ""
+		if len(fields) >= 2 {
+			rawTarget = fields[0]
+		}
+		target := resolveOwnerCmdTarget(client, msg, rawTarget)
 		xp, err := strconv.ParseInt(fields[len(fields)-1], 10, 64)
 		if target == "" || err != nil || xp <= 0 {
 			utils.SendReply(client, msg.Info.Chat, "❌ Invalid target or XP.")

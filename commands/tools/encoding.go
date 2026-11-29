@@ -588,9 +588,7 @@ func cmdBarcode(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.barcode <text>`")
 		return
 	}
-	if len(text) > 48 {
-		text = text[:48]
-	}
+	text = utils.TruncateRunes(text, 48, "")
 	_, _ = utils.SendImageData(context.Background(), client, msg.Info.Chat, RenderBarcodePNG(text), "image/png", "🏷️ Barcode: `"+text+"`")
 }
 

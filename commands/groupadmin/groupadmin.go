@@ -682,6 +682,10 @@ func cmdAutoRespon(client *whatsmeow.Client, msg *events.Message, args []string)
 		delete(cfg.AutoRespon, k)
 		_ = store.SaveGroupConfig(cfg)
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🗑️ Removed auto-response `%s`.", k))
+	case "clear", "reset":
+		cfg.AutoRespon = map[string]string{}
+		_ = store.SaveGroupConfig(cfg)
+		utils.SendReply(client, msg.Info.Chat, "🧹 Cleared all group auto-responses.")
 	default:
 		if len(cfg.AutoRespon) == 0 {
 			utils.SendReply(client, msg.Info.Chat, "🤖 No auto-responses configured. Use `.autorespon add key|reply`.")
