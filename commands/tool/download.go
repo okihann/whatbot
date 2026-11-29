@@ -50,6 +50,16 @@ func executeGenericDownload(client *whatsmeow.Client, msg *events.Message, args 
 	case isYouTubeLink(targetURL):
 		go downloadDirectYTVideo(client, msg.Info.Chat, targetURL)
 		return
+	case utils.IsInstagramURL(targetURL):
+		if cmd, ok := handlers.Commands["instagram"]; ok {
+			go cmd.Execute(client, msg, []string{targetURL})
+			return
+		}
+	case utils.IsTwitterURL(targetURL):
+		if cmd, ok := handlers.Commands["twitter"]; ok {
+			go cmd.Execute(client, msg, []string{targetURL})
+			return
+		}
 	}
 
 	go downloadGenericMedia(client, msg.Info.Chat, targetURL)

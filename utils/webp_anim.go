@@ -241,6 +241,7 @@ func WebPToMP4(ctx context.Context, webpData []byte) ([]byte, uint32, []byte, er
 	}
 	args = append(args,
 		"-c:v", "libx264",
+		"-preset", "veryfast",
 		"-pix_fmt", "yuv420p",
 		"-movflags", "+faststart",
 		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",

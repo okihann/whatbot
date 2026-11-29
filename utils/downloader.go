@@ -123,7 +123,29 @@ func resolveCookiesFile() string {
 	return ""
 }
 
-func baseYtDlpArgs() []string {
+// normalizeVideoQuality normalizes quality strings such as "720p", "1080P",
+// or "480" into a pure integer height string for yt-dlp's [height<=?N] filter.
+// Returns "" for "best" or any non-numeric value.
+func normalizeVideoQuality(quality string) string {
+	q := strings.TrimSpace(strings.ToLower(quality))
+	if q == "" || q == "best" {
+		return ""
+	}
+	q = strings.TrimSuffix(q, "p")
+	if q == "" {
+		return ""
+	}
+	for _, r := range q {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return q
+}
+
+// BaseYtDlpArgs returns the shared yt-dlp flags (IPv4, retries, browser UA,
+// JS runtime, and optional cookies.txt).
+func BaseYtDlpArgs() []string {
 	args := []string{
 		"--no-warnings",
 		"--force-ipv4",
@@ -131,6 +153,7 @@ func baseYtDlpArgs() []string {
 		"--retries", "3",
 		"--fragment-retries", "3",
 		"--socket-timeout", "15",
+		"--user-agent", BrowserUserAgent,
 	}
 	if rt := detectJSRuntime(); rt != "" {
 		args = append(args, "--js-runtimes", rt)
@@ -139,6 +162,10 @@ func baseYtDlpArgs() []string {
 		args = append(args, "--cookies", cookies)
 	}
 	return args
+}
+
+func baseYtDlpArgs() []string {
+	return BaseYtDlpArgs()
 }
 
 func isYouTubeURL(rawURL string) bool {
@@ -180,10 +207,10 @@ func GetVideoInfo(videoURL, quality string) (*YtDlpResponse, error) {
 	}
 
 	var formatSelector string
-	if quality == "" || quality == "best" {
+	if h := normalizeVideoQuality(quality); h == "" {
 		formatSelector = "bestvideo+bestaudio/best"
 	} else {
-		formatSelector = fmt.Sprintf("bestvideo[height<=?%s]+bestaudio/best[height<=?%s]/best", quality, quality)
+		formatSelector = fmt.Sprintf("bestvideo[height<=?%s]+bestaudio/best[height<=?%s]/best", h, h)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), ytDlpInfoTimeout)
@@ -203,6 +230,14 @@ func GetVideoInfo(videoURL, quality string) (*YtDlpResponse, error) {
 			"--dump-single-json",
 			"--extractor-args", "youtube:player_client=android_vr,mweb,web",
 			"-f", "bestvideo+bestaudio/best",
+			"--", videoURL,
+		)
+		stdout, stderr, err = runYtDlp(ctx, fallbackArgs)
+	} else if err != nil {
+		// Retry once with unconstrained format selector for social sites with non-standard streams.
+		fallbackArgs := append(baseYtDlpArgs(),
+			"--dump-single-json",
+			"-f", "best/bestvideo+bestaudio",
 			"--", videoURL,
 		)
 		stdout, stderr, err = runYtDlp(ctx, fallbackArgs)
@@ -265,6 +300,10 @@ func DownloadVideo(videoURL, outputFile, quality string) error {
 		return fmt.Errorf("could not extract ffmpeg for yt-dlp: %w", err)
 	}
 	defer ffmpegCleanup()
+	if _, ffprobeCleanup, pErr := GetFFprobePath(); pErr == nil {
+		defer ffprobeCleanup()
+	}
+	ffmpegDir := filepath.Dir(ffmpegPath)
 
 	workDir, err := os.MkdirTemp("", "nopebot-dl-*")
 	if err != nil {
@@ -273,21 +312,23 @@ func DownloadVideo(videoURL, outputFile, quality string) error {
 	defer os.RemoveAll(workDir)
 
 	var formatSelector string
-	if quality == "" || quality == "best" {
+	if h := normalizeVideoQuality(quality); h == "" {
 		formatSelector = "bestvideo+bestaudio/best"
 	} else {
-		formatSelector = fmt.Sprintf("bestvideo[height<=?%s]+bestaudio/best[height<=?%s]/best", quality, quality)
+		formatSelector = fmt.Sprintf("bestvideo[height<=?%s]+bestaudio/best[height<=?%s]/best", h, h)
 	}
 
-	runDownload := func(extraArgs ...string) (string, string, error) {
+	runDownload := func(formatArg string, withSort bool, extraArgs ...string) (string, string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), ytDlpDownloadTimeout)
 		defer cancel()
 
 		outTpl := filepath.Join(workDir, "media.%(ext)s")
-		args := append(baseYtDlpArgs(),
-			"--ffmpeg-location", ffmpegPath,
-			"-S", "vcodec:h264,res,acodec:m4a",
-			"-f", formatSelector,
+		args := append(baseYtDlpArgs(), "--ffmpeg-location", ffmpegDir)
+		if withSort {
+			args = append(args, "-S", "vcodec:h264,res,acodec:m4a")
+		}
+		args = append(args,
+			"-f", formatArg,
 			"--merge-output-format", "mp4",
 			"-o", outTpl,
 		)
@@ -305,13 +346,18 @@ func DownloadVideo(videoURL, outputFile, quality string) error {
 		return downloaded, stderr, nil
 	}
 
-	downloadedFile, stderr, err := runDownload()
+	downloadedFile, stderr, err := runDownload(formatSelector, true)
 	if err != nil && isYouTubeURL(videoURL) {
 		// Clean any partial artifacts and retry with fallback player clients.
 		cleanDir(workDir)
 		downloadedFile, stderr, err = runDownload(
+			"bestvideo+bestaudio/best", false,
 			"--extractor-args", "youtube:player_client=android_vr,mweb,web",
 		)
+	} else if err != nil {
+		// Retry once without strict codec/height filters for social media streams.
+		cleanDir(workDir)
+		downloadedFile, stderr, err = runDownload("best/bestvideo+bestaudio/b", false)
 	}
 	if err != nil {
 		return fmt.Errorf("yt-dlp download error: %w", classifyYtDlpError(stderr, err))
@@ -331,6 +377,10 @@ func DownloadAudioMP3(videoURL, outputFile string) error {
 		return fmt.Errorf("could not extract ffmpeg for yt-dlp: %w", err)
 	}
 	defer ffmpegCleanup()
+	if _, ffprobeCleanup, pErr := GetFFprobePath(); pErr == nil {
+		defer ffprobeCleanup()
+	}
+	ffmpegDir := filepath.Dir(ffmpegPath)
 
 	workDir, err := os.MkdirTemp("", "nopebot-audio-*")
 	if err != nil {
@@ -344,7 +394,7 @@ func DownloadAudioMP3(videoURL, outputFile string) error {
 
 		outTpl := filepath.Join(workDir, "audio.%(ext)s")
 		args := append(baseYtDlpArgs(),
-			"--ffmpeg-location", ffmpegPath,
+			"--ffmpeg-location", ffmpegDir,
 			"-f", "bestaudio/best",
 			"-x", "--audio-format", "mp3",
 			"--audio-quality", "0",

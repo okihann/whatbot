@@ -184,6 +184,27 @@ func TestSubcommandAliasesFunctional(t *testing.T) {
 	if len(cfg.AutoRespon) != 0 {
 		t.Fatalf(".resetrespon failed to clear auto-responses: %+v", cfg.AutoRespon)
 	}
+
+	// 4. Downloader short aliases must all resolve to their primary commands
+	dlAliases := map[string]string{
+		"igdl":      "instagram",
+		"ig":        "instagram",
+		"igreel":    "instagram",
+		"fbdl":      "facebook",
+		"twdl":      "twitter",
+		"xdl":       "twitter",
+		"ttdl":      "tiktok",
+		"tiktokdl":  "tiktok",
+		"pindl":     "pinterestdownloader",
+		"ytdl":      "youtube",
+		"threadsdl": "threads",
+	}
+	for alias, wantPrimary := range dlAliases {
+		cmd, ok := handlers.Commands[alias]
+		if !ok || cmd.Name != wantPrimary {
+			t.Fatalf("downloader alias %q resolved to ok=%v name=%q, want %q", alias, ok, cmd.Name, wantPrimary)
+		}
+	}
 }
 
 func TestStatefulGroupAndEconomyCommands(t *testing.T) {

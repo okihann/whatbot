@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -20,19 +21,21 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 )
 
+const inlineVideoLimitBytes = 16 * 1024 * 1024
+
 func init() {
 	cmds := []types.Command{
-		// Social / Video Downloaders (powered by yt-dlp + WhatsApp H.264 MP4 pipeline)
+		// Social / Video Downloaders (powered by specialized APIs + yt-dlp + WhatsApp H.264 MP4 pipeline)
 		{Name: "downloader", Category: "media", Description: "Universal media downloader for TikTok, IG, FB, Twitter/X, YouTube, CapCut, etc.", Usage: ".downloader <url>", Execute: cmdGenericYtDlp("Media")},
-		{Name: "instagram", Aliases: []string{"ig"}, Category: "media", Description: "Download Instagram Reels/Posts.", Usage: ".instagram <url>", Execute: cmdGenericYtDlp("Instagram")},
-		{Name: "facebook", Aliases: []string{"fb"}, Category: "media", Description: "Download Facebook videos/reels.", Usage: ".facebook <url>", Execute: cmdGenericYtDlp("Facebook")},
-		{Name: "twitter", Aliases: []string{"x"}, Category: "media", Description: "Download Twitter/X videos.", Usage: ".twitter <url>", Execute: cmdGenericYtDlp("Twitter/X")},
-		{Name: "threads", Category: "media", Description: "Download Threads videos.", Usage: ".threads <url>", Execute: cmdGenericYtDlp("Threads")},
+		{Name: "instagram", Aliases: []string{"ig", "igdl", "igreel", "igreels"}, Category: "media", Description: "Download Instagram Reels, Videos, Photos, and Carousels.", Usage: ".instagram <url>", Execute: cmdInstagram},
+		{Name: "facebook", Aliases: []string{"fb", "fbdl"}, Category: "media", Description: "Download Facebook videos/reels.", Usage: ".facebook <url>", Execute: cmdGenericYtDlp("Facebook")},
+		{Name: "twitter", Aliases: []string{"x", "twdl", "xdl", "twitterdl"}, Category: "media", Description: "Download Twitter/X videos, GIFs, and photos.", Usage: ".twitter <url>", Execute: cmdTwitter},
+		{Name: "threads", Aliases: []string{"threadsdl"}, Category: "media", Description: "Download Threads videos.", Usage: ".threads <url>", Execute: cmdGenericYtDlp("Threads")},
 		{Name: "douyin", Category: "media", Description: "Download Douyin videos.", Usage: ".douyin <url>", Execute: cmdGenericYtDlp("Douyin")},
 		{Name: "capcut", Category: "media", Description: "Download CapCut template videos.", Usage: ".capcut <url>", Execute: cmdGenericYtDlp("CapCut")},
 		{Name: "xiaohongshu", Aliases: []string{"xhs"}, Category: "media", Description: "Download Xiaohongshu (RedNote) videos.", Usage: ".xiaohongshu <url>", Execute: cmdGenericYtDlp("Xiaohongshu")},
 		{Name: "pixiv", Category: "media", Description: "Fetch Pixiv artwork info/preview by ID or URL.", Usage: ".pixiv <id|url>", Execute: cmdPixiv},
-		{Name: "pinterestdownloader", Aliases: []string{"pinterestvideo"}, Category: "media", Description: "Download Pinterest video/pin via URL.", Usage: ".pinterestvideo <url>", Execute: cmdGenericYtDlp("Pinterest")},
+		{Name: "pinterestdownloader", Aliases: []string{"pinterestvideo", "pindl"}, Category: "media", Description: "Download Pinterest video/photo pin via URL.", Usage: ".pinterestvideo <url>", Execute: cmdPinterestDL},
 
 		// File host / paste / Minecraft tools
 		{Name: "mediafire", Category: "media", Description: "Download file from a public MediaFire link.", Usage: ".mediafire <url>", Execute: cmdMediaFire},
@@ -44,7 +47,7 @@ func init() {
 		{Name: "minecraft", Category: "media", Description: "Check Minecraft server status or player skin. Usage: .minecraft <server_ip|skin username>", Execute: cmdMinecraft},
 
 		// YouTube & Music extensions
-		{Name: "youtube", Category: "media", Description: "Download YouTube video. Usage: .youtube <url|query>", Execute: cmdYouTubeVideo},
+		{Name: "youtube", Aliases: []string{"ytdl"}, Category: "media", Description: "Download YouTube video. Usage: .youtube <url|query>", Execute: cmdYouTubeVideo},
 		{Name: "ytsearch", Aliases: []string{"ytmusicsearch"}, Category: "media", Description: "Search YouTube / YouTube Music tracks.", Usage: ".ytsearch <query>", Execute: cmdYtSearch},
 		{Name: "ytthumb", Category: "media", Description: "Download HD thumbnail of a YouTube video.", Usage: ".ytthumb <url>", Execute: cmdYtThumb},
 		{Name: "ytclip", Category: "media", Description: "Clip a YouTube video segment. Usage: .ytclip <url> <start_sec> <end_sec>", Execute: cmdYtClip},
@@ -57,48 +60,214 @@ func init() {
 	}
 }
 
-func cmdGenericYtDlp(label string) func(*whatsmeow.Client, *events.Message, []string) {
-	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
-		rawURL := utils.ExtractURL(strings.Join(args, " "))
-		if rawURL == "" {
-			if q := utils.ExtractQuotedOrOwnMessage(msg); q != nil {
-				rawURL = utils.ExtractURL(utils.GetTextFromMessage(q))
+func extractURLFromArgsOrQuote(msg *events.Message, args []string) string {
+	rawURL := utils.ExtractURL(strings.Join(args, " "))
+	if rawURL == "" {
+		if q := utils.ExtractQuotedOrOwnMessage(msg); q != nil {
+			rawURL = utils.ExtractURL(utils.GetTextFromMessage(q))
+		}
+	}
+	return rawURL
+}
+
+func sendDownloadedVideoFile(ctx context.Context, client *whatsmeow.Client, msg *events.Message, filePath, caption, baseName string) error {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	if len(data) <= inlineVideoLimitBytes {
+		thumb, secs := utils.ExtractVideoMeta(filePath)
+		_, err = utils.SendVideoData(ctx, client, msg.Info.Chat, data, caption, secs, thumb)
+		return err
+	}
+	fileName := utils.SanitizeFilename(baseName) + ".mp4"
+	_, err = utils.SendDocumentData(ctx, client, msg.Info.Chat, data, "video/mp4", fileName, caption)
+	return err
+}
+
+func downloadAndSendDirectVideo(ctx context.Context, client *whatsmeow.Client, msg *events.Message, videoURL, referer, caption, baseName string) error {
+	headers := map[string]string{}
+	if referer != "" {
+		headers["Referer"] = referer
+	}
+	rawBytes, _, err := utils.DownloadHTTPBytes(ctx, videoURL, headers)
+	if err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp("", "nopebot-dvid-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	rawPath := filepath.Join(tmpDir, "raw.mp4")
+	outPath := filepath.Join(tmpDir, "ready.mp4")
+	if err := os.WriteFile(rawPath, rawBytes, 0600); err != nil {
+		return err
+	}
+	finalPath := rawPath
+	if err := utils.EnsureWhatsAppVideo(rawPath, outPath); err == nil {
+		finalPath = outPath
+	}
+	return sendDownloadedVideoFile(ctx, client, msg, finalPath, caption, baseName)
+}
+
+func cmdInstagram(client *whatsmeow.Client, msg *events.Message, args []string) {
+	rawURL := extractURLFromArgsOrQuote(msg, args)
+	if rawURL == "" || !utils.IsInstagramURL(rawURL) {
+		utils.SendReply(client, msg.Info.Chat, "📸 Usage: `.igdl <instagram_url>` (supports Reels, Videos, Photos & Carousels)")
+		return
+	}
+	utils.SendReply(client, msg.Info.Chat, "⏳ Downloading Instagram media...")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// 1. Try multi-strategy public Instagram extractor (handles Reels, Photos, and Carousels without login).
+	if ig, err := utils.FetchInstagramMedia(ctx, rawURL); err == nil && ig != nil && len(ig.Items) > 0 {
+		header := "📸 *Instagram Download*"
+		if ig.Author != "" {
+			header = fmt.Sprintf("📸 *Instagram (@%s)*", ig.Author)
+		}
+		if ig.Caption != "" {
+			header += "\n" + utils.TruncateRunes(ig.Caption, 300, "...")
+		}
+		sent := 0
+		limit := len(ig.Items)
+		if limit > 10 {
+			limit = 10
+		}
+		for i := 0; i < limit; i++ {
+			item := ig.Items[i]
+			capText := ""
+			if i == 0 {
+				capText = header
+			}
+			if item.IsVideo {
+				if err := downloadAndSendDirectVideo(ctx, client, msg, item.URL, "https://www.instagram.com/", capText, "instagram_"+ig.Shortcode); err == nil {
+					sent++
+				}
+			} else {
+				if imgBytes, ct, dlErr := utils.DownloadHTTPBytes(ctx, item.URL, map[string]string{"Referer": "https://www.instagram.com/"}); dlErr == nil && len(imgBytes) > 0 {
+					if !strings.HasPrefix(ct, "image/") {
+						ct = "image/jpeg"
+					}
+					if _, sendErr := utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, ct, capText); sendErr == nil {
+						sent++
+					}
+				}
 			}
 		}
+		if sent > 0 {
+			return
+		}
+	}
+
+	// 2. Fallback to yt-dlp (supports cookies.txt and video Reels).
+	downloadWithYtDlp(client, msg, rawURL, "Instagram")
+}
+
+func cmdTwitter(client *whatsmeow.Client, msg *events.Message, args []string) {
+	rawURL := extractURLFromArgsOrQuote(msg, args)
+	if rawURL == "" || !utils.IsTwitterURL(rawURL) {
+		utils.SendReply(client, msg.Info.Chat, "🐦 Usage: `.twitter <tweet_url>` (supports videos, GIFs & photos)")
+		return
+	}
+	utils.SendReply(client, msg.Info.Chat, "⏳ Downloading Twitter/X media...")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	if tw, err := utils.FetchTwitterMedia(ctx, rawURL); err == nil && tw != nil && len(tw.Items) > 0 {
+		header := "🐦 *Twitter/X Download*"
+		if tw.Author != "" {
+			header = fmt.Sprintf("🐦 *@%s*", tw.Author)
+		}
+		if tw.Text != "" {
+			header += "\n" + utils.TruncateRunes(tw.Text, 300, "...")
+		}
+		sent := 0
+		for i, item := range tw.Items {
+			if i >= 10 {
+				break
+			}
+			capText := ""
+			if i == 0 {
+				capText = header
+			}
+			if item.IsVideo {
+				if err := downloadAndSendDirectVideo(ctx, client, msg, item.URL, "", capText, "twitter_video"); err == nil {
+					sent++
+				}
+			} else {
+				if imgBytes, ct, dlErr := utils.DownloadHTTPBytes(ctx, item.URL, nil); dlErr == nil && len(imgBytes) > 0 {
+					if !strings.HasPrefix(ct, "image/") {
+						ct = "image/jpeg"
+					}
+					if _, sendErr := utils.SendImageData(ctx, client, msg.Info.Chat, imgBytes, ct, capText); sendErr == nil {
+						sent++
+					}
+				}
+			}
+		}
+		if sent > 0 {
+			return
+		}
+	}
+
+	downloadWithYtDlp(client, msg, rawURL, "Twitter/X")
+}
+
+func cmdPinterestDL(client *whatsmeow.Client, msg *events.Message, args []string) {
+	rawURL := extractURLFromArgsOrQuote(msg, args)
+	if rawURL == "" {
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.pindl <pinterest_url>`")
+		return
+	}
+	if cmd, ok := handlers.Commands["pinterest"]; ok {
+		cmd.Execute(client, msg, []string{rawURL})
+		return
+	}
+	downloadWithYtDlp(client, msg, rawURL, "Pinterest")
+}
+
+func cmdGenericYtDlp(label string) func(*whatsmeow.Client, *events.Message, []string) {
+	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
+		rawURL := extractURLFromArgsOrQuote(msg, args)
 		if rawURL == "" {
 			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("Usage: reply to or pass a %s URL.", label))
 			return
 		}
+		if utils.IsInstagramURL(rawURL) {
+			cmdInstagram(client, msg, []string{rawURL})
+			return
+		}
+		if utils.IsTwitterURL(rawURL) {
+			cmdTwitter(client, msg, []string{rawURL})
+			return
+		}
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("⏳ Downloading %s media...", label))
+		downloadWithYtDlp(client, msg, rawURL, label)
+	}
+}
 
-		tmpDir, err := os.MkdirTemp("", "nopebot-dl-*")
-		if err != nil {
-			utils.SendReply(client, msg.Info.Chat, "❌ Temp dir error: "+err.Error())
-			return
-		}
-		defer os.RemoveAll(tmpDir)
+func downloadWithYtDlp(client *whatsmeow.Client, msg *events.Message, rawURL, label string) {
+	tmpDir, err := os.MkdirTemp("", "nopebot-dl-*")
+	if err != nil {
+		utils.SendReply(client, msg.Info.Chat, "❌ Temp dir error: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
 
-		outRaw := filepath.Join(tmpDir, "video.mp4")
-		if err := utils.DownloadVideo(rawURL, outRaw, "720p"); err != nil {
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ %s download failed: %v", label, err))
-			return
-		}
-		outReady := filepath.Join(tmpDir, "ready.mp4")
-		finalPath := outRaw
-		if err := utils.EnsureWhatsAppVideo(outRaw, outReady); err == nil {
-			finalPath = outReady
-		}
-		data, err := os.ReadFile(finalPath)
-		if err != nil {
-			utils.SendReply(client, msg.Info.Chat, "❌ Failed to read downloaded video.")
-			return
-		}
-		thumb, secs := utils.ExtractVideoMeta(finalPath)
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		if _, err := utils.SendVideoData(ctx, client, msg.Info.Chat, data, fmt.Sprintf("✅ %s Download", label), secs, thumb); err != nil {
-			utils.SendReply(client, msg.Info.Chat, "❌ Upload to WhatsApp failed: "+err.Error())
-		}
+	outReady := filepath.Join(tmpDir, "video.mp4")
+	if err := utils.DownloadVideo(rawURL, outReady, "720"); err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ %s download failed: %v", label, err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := sendDownloadedVideoFile(ctx, client, msg, outReady, fmt.Sprintf("✅ %s Download", label), label); err != nil {
+		utils.SendReply(client, msg.Info.Chat, "❌ Upload to WhatsApp failed: "+err.Error())
 	}
 }
 
@@ -110,23 +279,25 @@ func cmdPixiv(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.pixiv <illust_id or URL>`")
 		return
 	}
-	imgURL := fmt.Sprintf("https://pixiv.cat/%s.jpg", id)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	data, ct, err := utils.DownloadHTTPBytes(ctx, imgURL, nil)
-	if err != nil || !strings.HasPrefix(ct, "image/") {
-		imgURL = fmt.Sprintf("https://pixiv.cat/%s-1.jpg", id)
-		data, ct, err = utils.DownloadHTTPBytes(ctx, imgURL, nil)
+	candidates := []string{
+		fmt.Sprintf("https://pixiv.re/%s.jpg", id),
+		fmt.Sprintf("https://pixiv.re/%s-1.jpg", id),
+		fmt.Sprintf("https://pixiv.nl/%s.jpg", id),
+		fmt.Sprintf("https://pixiv.cat/%s.jpg", id),
 	}
-	if err != nil || !strings.HasPrefix(ct, "image/") {
-		utils.SendReply(client, msg.Info.Chat, "❌ Could not fetch Pixiv artwork `"+id+"`.")
-		return
+	for _, imgURL := range candidates {
+		if data, ct, err := utils.DownloadHTTPBytes(ctx, imgURL, nil); err == nil && strings.HasPrefix(ct, "image/") && len(data) > 500 {
+			_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, data, ct, fmt.Sprintf("🎨 Pixiv #%s", id))
+			return
+		}
 	}
-	_, _ = utils.SendImageData(ctx, client, msg.Info.Chat, data, ct, fmt.Sprintf("🎨 Pixiv #%s", id))
+	utils.SendReply(client, msg.Info.Chat, "❌ Could not fetch Pixiv artwork `"+id+"`.")
 }
 
 func cmdMediaFire(client *whatsmeow.Client, msg *events.Message, args []string) {
-	rawURL := utils.ExtractURL(strings.Join(args, " "))
+	rawURL := extractURLFromArgsOrQuote(msg, args)
 	if rawURL == "" {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.mediafire <url>`")
 		return
@@ -138,8 +309,18 @@ func cmdMediaFire(client *whatsmeow.Client, msg *events.Message, args []string) 
 		utils.SendReply(client, msg.Info.Chat, "❌ Failed to fetch MediaFire page: "+err.Error())
 		return
 	}
-	re := regexp.MustCompile(`https://download\d+\.mediafire\.com/[^"'\s<>]+`)
-	dlURL := re.FindString(string(htmlBytes))
+	htmlStr := string(htmlBytes)
+	var dlURL string
+	// MediaFire sometimes obfuscates the download button URL in base64 data-scrambled-url.
+	if sm := regexp.MustCompile(`data-scrambled-url="([^"]+)"`).FindStringSubmatch(htmlStr); len(sm) >= 2 {
+		if dec, decErr := base64.StdEncoding.DecodeString(sm[1]); decErr == nil && strings.HasPrefix(string(dec), "http") {
+			dlURL = string(dec)
+		}
+	}
+	if dlURL == "" {
+		re := regexp.MustCompile(`https?://download\d*\.mediafire\.com/[^"'\s<>]+`)
+		dlURL = re.FindString(htmlStr)
+	}
 	if dlURL == "" {
 		utils.SendReply(client, msg.Info.Chat, "❌ Could not extract direct download link from MediaFire.")
 		return
@@ -161,15 +342,20 @@ func cmdGDrive(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.gdrive <public_google_drive_link>`")
 		return
 	}
-	dlURL := "https://drive.google.com/uc?export=download&id=" + m[1]
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	data, ct, err := utils.DownloadHTTPBytes(ctx, dlURL, nil)
-	if err != nil || strings.Contains(ct, "text/html") {
-		utils.SendReply(client, msg.Info.Chat, "⚠️ File is either private or too large for direct GDrive download.\nDirect link: "+dlURL)
-		return
+	candidates := []string{
+		"https://drive.usercontent.google.com/download?id=" + m[1] + "&export=download&confirm=t",
+		"https://drive.google.com/uc?export=download&confirm=t&id=" + m[1],
 	}
-	_, _ = utils.SendDocumentData(ctx, client, msg.Info.Chat, data, ct, "gdrive_"+m[1], "☁️ Google Drive File")
+	for _, dlURL := range candidates {
+		data, ct, err := utils.DownloadHTTPBytes(ctx, dlURL, nil)
+		if err == nil && !strings.Contains(ct, "text/html") && len(data) > 0 {
+			_, _ = utils.SendDocumentData(ctx, client, msg.Info.Chat, data, ct, "gdrive_"+m[1], "☁️ Google Drive File")
+			return
+		}
+	}
+	utils.SendReply(client, msg.Info.Chat, "⚠️ File is either private or too large for direct GDrive download.\nDirect link: https://drive.google.com/uc?export=download&id="+m[1])
 }
 
 func cmdPixelDrain(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -384,7 +570,12 @@ func cmdYtClip(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.ytclip <youtube_url> <start_sec> <end_sec>` (e.g. `.ytclip https://youtu.be/... 10 25`)")
 		return
 	}
-	rawURL, startSec, endSec := fields[0], fields[1], fields[2]
+	rawURL := utils.ExtractURL(fields[0])
+	if rawURL == "" {
+		utils.SendReply(client, msg.Info.Chat, "❌ Invalid video URL.")
+		return
+	}
+	startSec, endSec := fields[1], fields[2]
 	utils.SendReply(client, msg.Info.Chat, "✂️ Clipping YouTube segment...")
 	tmpDir, err := os.MkdirTemp("", "nopebot-ytclip-*")
 	if err != nil {
@@ -393,7 +584,7 @@ func cmdYtClip(client *whatsmeow.Client, msg *events.Message, args []string) {
 	defer os.RemoveAll(tmpDir)
 
 	fullPath := filepath.Join(tmpDir, "full.mp4")
-	if err := utils.DownloadVideo(rawURL, fullPath, "480p"); err != nil {
+	if err := utils.DownloadVideo(rawURL, fullPath, "480"); err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Download failed: "+err.Error())
 		return
 	}
@@ -416,7 +607,7 @@ func cmdYtClip(client *whatsmeow.Client, msg *events.Message, args []string) {
 }
 
 func cmdYtSub(client *whatsmeow.Client, msg *events.Message, args []string) {
-	rawURL := utils.ExtractURL(strings.Join(args, " "))
+	rawURL := extractURLFromArgsOrQuote(msg, args)
 	if rawURL == "" {
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.ytsub <youtube_url>`")
 		return
@@ -433,10 +624,20 @@ func cmdYtSub(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	ytArgs := append(utils.BaseYtDlpArgs(),
+		"--skip-download", "--write-auto-sub", "--write-sub",
+		"--sub-lang", "en,id", "--convert-subs", "srt",
+		"-o", filepath.Join(tmpDir, "sub.%(ext)s"),
+	)
+	if ffPath, ffClean, ffErr := utils.GetFFmpegPath(); ffErr == nil {
+		defer ffClean()
+		ytArgs = append(ytArgs, "--ffmpeg-location", filepath.Dir(ffPath))
+	}
+	ytArgs = append(ytArgs, "--", rawURL)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ytPath, "--skip-download", "--write-auto-sub", "--write-sub", "--sub-lang", "en,id", "--convert-subs", "srt", "-o", filepath.Join(tmpDir, "sub.%(ext)s"), rawURL)
-	_ = cmd.Run()
+	_ = exec.CommandContext(ctx, ytPath, ytArgs...).Run()
 
 	entries, _ := os.ReadDir(tmpDir)
 	for _, e := range entries {

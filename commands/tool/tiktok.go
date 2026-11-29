@@ -22,11 +22,19 @@ import (
 func init() {
 	handlers.RegisterCommand(types.Command{
 		Name:        "tiktok",
-		Aliases:     []string{"tt"},
+		Aliases:     []string{"tt", "ttdl", "tiktokdl"},
 		Description: "Download TikTok videos or photo slideshows without watermark.",
 		Category:    "media",
 		Execute:     executeTiktok,
 	})
+}
+
+func normalizeTikWMURL(u string) string {
+	u = strings.TrimSpace(u)
+	if strings.HasPrefix(u, "/") {
+		return "https://www.tikwm.com" + u
+	}
+	return u
 }
 
 type tikwmResponse struct {
@@ -69,12 +77,23 @@ func fetchTikWM(ctx context.Context, tiktokURL string) (*tikwmResponse, error) {
 	if result.Code != 0 {
 		return nil, fmt.Errorf("tikwm error: %s", result.Msg)
 	}
+	result.Data.Play = normalizeTikWMURL(result.Data.Play)
+	result.Data.HDPlay = normalizeTikWMURL(result.Data.HDPlay)
+	result.Data.Music = normalizeTikWMURL(result.Data.Music)
+	for i := range result.Data.Images {
+		result.Data.Images[i] = normalizeTikWMURL(result.Data.Images[i])
+	}
 	return &result, nil
 }
 
 func executeTiktok(client *whatsmeow.Client, msg *events.Message, args []string) {
 	rawInput := strings.TrimSpace(strings.Join(args, " "))
 	targetURL := utils.ExtractURL(rawInput)
+	if targetURL == "" {
+		if q := utils.ExtractQuotedOrOwnMessage(msg); q != nil {
+			targetURL = utils.ExtractURL(utils.GetTextFromMessage(q))
+		}
+	}
 	if targetURL == "" || !isTikTokURL(targetURL) {
 		utils.SendReply(client, msg.Info.Chat, "❌ Please provide a valid TikTok link.")
 		return

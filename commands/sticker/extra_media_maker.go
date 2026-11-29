@@ -3,6 +3,7 @@ package stickercmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -10,6 +11,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,7 @@ import (
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
+	_ "golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -81,42 +84,32 @@ func userWatermark(client *whatsmeow.Client, msg *events.Message) (string, strin
 	return pack, author
 }
 
-func downloadAudioWithYtDlp(ctx context.Context, rawURL string) ([]byte, error) {
-	ytPath, cleanup, err := utils.GetYtDlpPath()
-	if err != nil {
-		return nil, fmt.Errorf("yt-dlp unavailable: %w", err)
-	}
-	defer cleanup()
-	ffPath, ffClean, err := utils.GetFFmpegPath()
-	if err != nil {
-		return nil, fmt.Errorf("ffmpeg unavailable: %w", err)
-	}
-	defer ffClean()
-
+func downloadAudioWithYtDlp(rawURL string) ([]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "nopebot-dlmp3-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	outTmpl := filepath.Join(tmpDir, "audio.%(ext)s")
-	cmd := exec.CommandContext(ctx, ytPath,
-		"--no-playlist", "-x", "--audio-format", "mp3", "--audio-quality", "128K",
-		"--ffmpeg-location", filepath.Dir(ffPath),
-		"-o", outTmpl, rawURL,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	outMP3 := filepath.Join(tmpDir, "track.mp3")
+	if err := utils.DownloadAudioMP3(rawURL, outMP3); err != nil {
+		return nil, err
 	}
-	matches, _ := filepath.Glob(filepath.Join(tmpDir, "audio.*"))
-	if len(matches) == 0 {
-		return nil, fmt.Errorf("no audio file produced")
+	return os.ReadFile(outMP3)
+}
+
+func extractArgOrQuotedURL(msg *events.Message, args []string) string {
+	u := utils.ExtractURL(strings.Join(args, " "))
+	if u == "" {
+		if q := utils.ExtractQuotedOrOwnMessage(msg); q != nil {
+			u = utils.ExtractURL(utils.GetTextFromMessage(q))
+		}
 	}
-	return os.ReadFile(matches[0])
+	return u
 }
 
 func cmdSoundCloud(client *whatsmeow.Client, msg *events.Message, args []string) {
-	rawURL := strings.TrimSpace(strings.Join(args, " "))
+	rawURL := extractArgOrQuotedURL(msg, args)
 	if rawURL == "" {
 		utils.SendReply(client, msg.Info.Chat, "☁️ Usage: `.soundcloud <soundcloud_url>`")
 		return
@@ -124,7 +117,7 @@ func cmdSoundCloud(client *whatsmeow.Client, msg *events.Message, args []string)
 	utils.SendReply(client, msg.Info.Chat, "⏳ Downloading SoundCloud track...")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	mp3, err := downloadAudioWithYtDlp(ctx, rawURL)
+	mp3, err := downloadAudioWithYtDlp(rawURL)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ SoundCloud download failed: "+err.Error())
 		return
@@ -133,7 +126,7 @@ func cmdSoundCloud(client *whatsmeow.Client, msg *events.Message, args []string)
 }
 
 func cmdTikTokMP3(client *whatsmeow.Client, msg *events.Message, args []string) {
-	rawURL := strings.TrimSpace(strings.Join(args, " "))
+	rawURL := extractArgOrQuotedURL(msg, args)
 	if rawURL == "" {
 		utils.SendReply(client, msg.Info.Chat, "🎵 Usage: `.tiktokmp3 <tiktok_url>`")
 		return
@@ -141,7 +134,28 @@ func cmdTikTokMP3(client *whatsmeow.Client, msg *events.Message, args []string) 
 	utils.SendReply(client, msg.Info.Chat, "⏳ Extracting TikTok audio...")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	mp3, err := downloadAudioWithYtDlp(ctx, rawURL)
+
+	// Fast-path: TikWM API returns direct MP3 audio (also works for TikTok photo slideshows).
+	if body, _, err := utils.DownloadHTTPBytes(ctx, "https://www.tikwm.com/api/?url="+url.QueryEscape(rawURL), map[string]string{"Accept": "application/json"}); err == nil {
+		var tw struct {
+			Code int `json:"code"`
+			Data struct {
+				Music string `json:"music"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(body, &tw) == nil && tw.Code == 0 && tw.Data.Music != "" {
+			musicURL := tw.Data.Music
+			if strings.HasPrefix(musicURL, "/") {
+				musicURL = "https://www.tikwm.com" + musicURL
+			}
+			if mp3, _, dlErr := utils.DownloadHTTPBytes(ctx, musicURL, nil); dlErr == nil && len(mp3) > 1000 {
+				_, _ = utils.SendAudioData(ctx, client, msg.Info.Chat, mp3, "audio/mpeg", 0, false)
+				return
+			}
+		}
+	}
+
+	mp3, err := downloadAudioWithYtDlp(rawURL)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ TikTok MP3 extraction failed: "+err.Error())
 		return
