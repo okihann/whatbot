@@ -54,6 +54,7 @@ func init() {
 		{Name: "clearchat", Aliases: []string{"deletechat"}, Category: "owner", OwnerOnly: true, Description: "Clear local cached chat history for this chat.", Execute: cmdClearChat},
 		{Name: "gostats", Category: "owner", OwnerOnly: true, Description: "Show Go runtime memory, goroutines, and GC stats.", Execute: cmdGoStats},
 		{Name: "msgstats", Aliases: []string{"stats"}, Category: "owner", OwnerOnly: true, Description: "Show bot message/command throughput and SQLite WAL stats.", Execute: cmdMsgStats},
+		{Name: "web", Aliases: []string{"website", "webui"}, Category: "owner", OwnerOnly: true, Description: "Toggle the web server (WhatsApp Web UI, Arcade, and API) on or off. Usage: .web [on|off|toggle|status]", Usage: ".web [on|off|toggle|status]", Execute: cmdWebServer},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)
@@ -629,4 +630,52 @@ func cmdMsgStats(client *whatsmeow.Client, msg *events.Message, args []string) {
 		len(handlers.PrimaryCommands),
 		strings.ToUpper(walMode),
 	))
+}
+
+func cmdWebServer(client *whatsmeow.Client, msg *events.Message, args []string) {
+	action := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	switch action {
+	case "", "status":
+		if ai.IsWebServerRunning() {
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🌐 Website is currently *ON*.\n• URL: %s\n• Arcade: %s/games\n\nUse `.web off` to turn it off.", publicBaseURL(), publicBaseURL()))
+		} else {
+			utils.SendReply(client, msg.Info.Chat, "🔒 Website is currently *OFF*.\n\nUse `.web on` to turn it on.")
+		}
+	case "on", "start", "1", "true":
+		if ai.IsWebServerRunning() {
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🌐 Website is already *ON* (%s).", publicBaseURL()))
+			return
+		}
+		if err := ai.StartWebServer(); err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed to start website: "+err.Error())
+			return
+		}
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Website turned *ON*.\n• URL: %s\n• Arcade: %s/games", publicBaseURL(), publicBaseURL()))
+	case "off", "stop", "0", "false":
+		if !ai.IsWebServerRunning() {
+			utils.SendReply(client, msg.Info.Chat, "🔒 Website is already *OFF*.")
+			return
+		}
+		if err := ai.StopWebServer(); err != nil {
+			utils.SendReply(client, msg.Info.Chat, "⚠️ Website stopped with warning: "+err.Error())
+			return
+		}
+		utils.SendReply(client, msg.Info.Chat, "🔒 Website turned *OFF*.")
+	case "toggle":
+		if ai.IsWebServerRunning() {
+			if err := ai.StopWebServer(); err != nil {
+				utils.SendReply(client, msg.Info.Chat, "⚠️ Website stopped with warning: "+err.Error())
+				return
+			}
+			utils.SendReply(client, msg.Info.Chat, "🔒 Website turned *OFF*.")
+		} else {
+			if err := ai.StartWebServer(); err != nil {
+				utils.SendReply(client, msg.Info.Chat, "❌ Failed to start website: "+err.Error())
+				return
+			}
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Website turned *ON*.\n• URL: %s\n• Arcade: %s/games", publicBaseURL(), publicBaseURL()))
+		}
+	default:
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.web [on|off|toggle|status]`")
+	}
 }

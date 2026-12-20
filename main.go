@@ -379,6 +379,18 @@ func startTenantExpiryReaper(stopCh <-chan struct{}, mgr *botAccountManager) {
 	}()
 }
 
+func startWebServer() {
+	if err := ai.StartWebServer(); err != nil {
+		fmt.Printf("⚠️ [WEB] %v\n", err)
+	}
+}
+
+func stopWebServer() {
+	if err := ai.StopWebServer(); err != nil {
+		fmt.Printf("⚠️ [WEB] Shutdown error: %v\n", err)
+	}
+}
+
 func startNgrok() {
 	if err := publicTunnel.Start(ngrokConfig); err != nil {
 		fmt.Printf("⚠️ [NGROK] %v\n", err)
@@ -450,8 +462,17 @@ func main() {
 	pairing.SetDefaultQueue(pairQueue)
 	webHub.SetPairingQueue(pairQueue)
 
-	// Start HTTP server with WhatsApp Web UI + Sequential /pair/{token} + Arcade /games + AI API.
-	go ai.StartServerWithExtra(webHub.Mount)
+	// Warm up AI models in the background regardless of whether the web UI is enabled.
+	go ai.RefreshModels()
+
+	// Register WhatsApp Web UI + Sequential /pair/{token} + Arcade /games + AI API routes.
+	// WEB_ENABLED controls whether the HTTP server starts automatically on boot (default: false).
+	ai.SetServerMount(webHub.Mount)
+	if ai.AppConfig.WebEnabled {
+		startWebServer()
+	} else {
+		fmt.Println("🔒 [WEB] Disabled at startup (WEB_ENABLED=false). Type 'web on' or send '.web on' to start.")
+	}
 
 	// NGROK_ENABLED controls startup. Credentials remain environment-only.
 	startNgrok()
@@ -478,8 +499,12 @@ func main() {
 
 	fmt.Println("\n==============================================================")
 	fmt.Println("Multi-Device Manager is Running. Press CTRL+C to exit.")
-	fmt.Printf("WhatsApp Web UI (Android Companion): http://localhost%s\n", ai.AppConfig.ServerPort)
-	fmt.Printf("Web Arcade MiniGames               : http://localhost%s/games\n", ai.AppConfig.ServerPort)
+	if ai.IsWebServerRunning() {
+		fmt.Printf("WhatsApp Web UI (Android Companion): http://localhost%s (ON)\n", ai.AppConfig.ServerPort)
+		fmt.Printf("Web Arcade MiniGames               : http://localhost%s/games\n", ai.AppConfig.ServerPort)
+	} else {
+		fmt.Printf("WhatsApp Web UI (Android Companion): OFF (type 'web on' or send '.web on' to start on %s)\n", ai.AppConfig.ServerPort)
+	}
 	fmt.Printf("Registered Primary Commands        : %d\n", len(handlers.PrimaryCommands))
 	fmt.Println("SQLite Mode: Sequential WAL (session.db + webchat.db + botdata.db)")
 	fmt.Println("QR Pairing : Strict FIFO Sequential Queue (90s per buyer)")
@@ -487,6 +512,9 @@ func main() {
 	fmt.Println(" - 'add'       : Queue a new sequential QR pairing slot")
 	fmt.Println(" - 'list'      : Show connected bot numbers")
 	fmt.Println(" - 'remove ID' : Wipe and unlink an account")
+	fmt.Println(" - 'web on'    : Start the web server (Web UI + Arcade + API)")
+	fmt.Println(" - 'web off'   : Stop the web server")
+	fmt.Println(" - 'web'       : Show current web server status")
 	fmt.Println(" - 'ngrok on'  : Start the configured ngrok tunnel")
 	fmt.Println(" - 'ngrok off' : Stop the ngrok tunnel")
 	fmt.Println(" - 'ngrok'     : Show current ngrok status")
@@ -519,6 +547,16 @@ func main() {
 				}
 				fmt.Println("--------------------------------")
 				clientsMu.Unlock()
+			case "web on":
+				startWebServer()
+			case "web off":
+				stopWebServer()
+			case "web":
+				if ai.IsWebServerRunning() {
+					fmt.Printf("  [WEB] Server is ON (http://localhost%s)\n", ai.AppConfig.ServerPort)
+				} else {
+					fmt.Println("  [WEB] Server is OFF")
+				}
 			case "ngrok on":
 				startNgrok()
 			case "ngrok off":
@@ -540,6 +578,7 @@ func main() {
 	close(stopBg)
 	pairQueue.Close()
 	stopNgrok()
+	stopWebServer()
 	fmt.Println("\nShutting down all WhatsApp clients gracefully...")
 	clientsMu.Lock()
 	for _, client := range activeClients {

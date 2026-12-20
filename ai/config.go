@@ -28,6 +28,7 @@ func (p *ProviderConfig) GetNextKey() string {
 type Config struct {
 	ServerSecret string
 	ServerPort   string
+	WebEnabled   bool
 	JinaKeys     []string
 	jinaIndex    uint64
 	TavilyKeys   []string
@@ -52,6 +53,15 @@ func (c *Config) GetNextTavilyKey() string {
 }
 
 var AppConfig Config
+
+func parseBool(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on", "enabled":
+		return true
+	default:
+		return false
+	}
+}
 
 func parseKeys(envValue string) []string {
 	if envValue == "" {
@@ -99,6 +109,7 @@ func LoadEnv() {
 	AppConfig = Config{
 		ServerSecret: os.Getenv("MY_SERVER_API_KEY"),
 		ServerPort:   port,
+		WebEnabled:   parseBool(os.Getenv("WEB_ENABLED")),
 		JinaKeys:     parseKeys(os.Getenv("JINA_API_KEYS")),
 		TavilyKeys:   parseKeys(os.Getenv("TAVILY_API_KEYS")),
 	}
@@ -133,6 +144,7 @@ func LoadEnv() {
 	log.Println("--------------------------------------------------")
 	log.Println("🛠️  [CONFIG DIAGNOSTICS]")
 	log.Printf(" 🔌 Server Port         : %s\n", AppConfig.ServerPort)
+	log.Printf(" 🌐 Web Server Enabled  : %v\n", AppConfig.WebEnabled)
 	log.Printf(" 🔑 Server Secret       : %s\n", MaskKey(AppConfig.ServerSecret))
 	log.Printf(" 🔎 Jina Keys Loaded    : %d accounts\n", len(AppConfig.JinaKeys))
 	log.Printf(" 🔍 Tavily Keys Loaded  : %d accounts\n", len(AppConfig.TavilyKeys))

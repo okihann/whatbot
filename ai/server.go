@@ -1,27 +1,40 @@
 package ai
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"bot/types"
 )
 
-func StartServer() {
-	StartServerWithExtra(nil)
+var (
+	serverMu     sync.Mutex
+	httpServer   *http.Server
+	serverCancel context.CancelFunc
+	serverMount  func(mux *http.ServeMux)
+	modelsOnce   sync.Once
+)
+
+// SetServerMount registers the extra route mounter (e.g. the WhatsApp Web UI)
+// used whenever StartWebServer starts the HTTP server.
+func SetServerMount(mount func(mux *http.ServeMux)) {
+	serverMu.Lock()
+	serverMount = mount
+	serverMu.Unlock()
 }
 
-// StartServerWithExtra starts the HTTP server on AppConfig.ServerPort and allows
-// callers (e.g. the WhatsApp Web Android Companion UI) to register extra routes
-// on the same ServeMux so both local and ngrok traffic share a single port.
-func StartServerWithExtra(mount func(mux *http.ServeMux)) {
+func buildServerMux(mount func(mux *http.ServeMux)) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/v1/models", authMiddleware(handleGetModels))
@@ -38,13 +51,113 @@ func StartServerWithExtra(mount func(mux *http.ServeMux)) {
 	if mount != nil {
 		mount(mux)
 	}
+	return mux
+}
 
-	log.Printf("🌐 [SERVER] HTTP + WhatsApp Web Server started on port %s...\n", AppConfig.ServerPort)
+// StartWebServer starts the toggleable HTTP + WhatsApp Web server on AppConfig.ServerPort.
+// Returns an error if the server is already running or the port cannot be bound.
+func StartWebServer() error {
+	serverMu.Lock()
+	if httpServer != nil {
+		addr := httpServer.Addr
+		serverMu.Unlock()
+		return fmt.Errorf("web server is already running on %s", addr)
+	}
+	mount := serverMount
+	addr := AppConfig.ServerPort
+	if addr == "" {
+		addr = ":8080"
+	}
 
-	go RefreshModels()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		serverMu.Unlock()
+		return fmt.Errorf("failed to listen on %s: %w", addr, err)
+	}
 
-	if err := http.ListenAndServe(AppConfig.ServerPort, mux); err != nil {
-		log.Fatalf("💥 [SERVER FATAL] Failed to start HTTP server: %v", err)
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: buildServerMux(mount),
+		BaseContext: func(net.Listener) context.Context {
+			return baseCtx
+		},
+	}
+
+	httpServer = srv
+	serverCancel = baseCancel
+	serverMu.Unlock()
+
+	log.Printf("🌐 [SERVER] HTTP + WhatsApp Web Server started on port %s...\n", addr)
+
+	modelsOnce.Do(func() {
+		go RefreshModels()
+	})
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("⚠️ [SERVER] HTTP server stopped unexpectedly: %v\n", err)
+		}
+		serverMu.Lock()
+		if httpServer == srv {
+			httpServer = nil
+			if serverCancel != nil {
+				serverCancel()
+				serverCancel = nil
+			}
+		}
+		serverMu.Unlock()
+	}()
+
+	return nil
+}
+
+// StopWebServer gracefully shuts down the running HTTP + WhatsApp Web server
+// and terminates any active SSE streams so the port is released immediately.
+func StopWebServer() error {
+	serverMu.Lock()
+	srv := httpServer
+	cancel := serverCancel
+	httpServer = nil
+	serverCancel = nil
+	serverMu.Unlock()
+
+	if srv == nil {
+		return nil
+	}
+
+	// Cancel base context first so long-lived SSE connections (/api/wa/events) exit immediately.
+	if cancel != nil {
+		cancel()
+	}
+
+	ctx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		_ = srv.Close()
+	}
+	log.Println("🔒 [SERVER] HTTP + WhatsApp Web Server stopped.")
+	return err
+}
+
+// IsWebServerRunning reports whether the HTTP + WhatsApp Web server is currently listening.
+func IsWebServerRunning() bool {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return httpServer != nil
+}
+
+func StartServer() {
+	StartServerWithExtra(nil)
+}
+
+// StartServerWithExtra registers extra routes and starts the HTTP server on AppConfig.ServerPort.
+func StartServerWithExtra(mount func(mux *http.ServeMux)) {
+	SetServerMount(mount)
+	if err := StartWebServer(); err != nil {
+		log.Printf("⚠️ [SERVER] %v\n", err)
 	}
 }
 
