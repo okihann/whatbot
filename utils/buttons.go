@@ -2,10 +2,12 @@ package utils
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -15,6 +17,32 @@ import (
 type QuickReply struct {
 	ID   string
 	Text string
+}
+
+// InteractiveButton describes a WhatsApp NativeFlow interactive button.
+// Supported Name values:
+//   - "quick_reply" (uses DisplayText, ID)
+//   - "cta_url"     (uses DisplayText, URL)
+//   - "cta_copy"    (uses DisplayText, CopyCode)
+//   - any custom native flow button name with RawParamsJSON set.
+type InteractiveButton struct {
+	Name          string
+	DisplayText   string
+	ID            string
+	URL           string
+	CopyCode      string
+	RawParamsJSON string
+}
+
+// InteractiveOptions configures optional experimental WhatsApp stanza flags
+// for SendInteractiveButtons.
+type InteractiveOptions struct {
+	// IncludeBizBotNode appends <bot biz_bot="1"/> alongside the <biz> node.
+	// Some personal/business accounts render interactive buttons better with it,
+	// though it is experimental and may still be filtered by WhatsApp clients.
+	IncludeBizBotNode bool
+	// WrapViewOnce wraps InteractiveMessage inside ViewOnceMessage (legacy workaround).
+	WrapViewOnce bool
 }
 
 // SendButtons sends a legacy ButtonsMessage.
@@ -51,6 +79,174 @@ func SendButtons(client *whatsmeow.Client, jid waTypes.JID, title, body, footer 
 	return client.SendMessage(context.Background(), jid, msg)
 }
 
+// BuildInteractiveMessage constructs a NativeFlow InteractiveMessage protobuf
+// and its matching AdditionalNodes (<biz><interactive .../></biz>) for whatsmeow.
+func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveButton, opts InteractiveOptions) (*waE2E.Message, []waBinary.Node, error) {
+	if len(buttons) == 0 {
+		return nil, nil, fmt.Errorf("no buttons provided")
+	}
+
+	nfButtons := make([]*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton, 0, len(buttons))
+	flowName := ""
+	for _, b := range buttons {
+		name := strings.TrimSpace(b.Name)
+		if name == "" {
+			name = "quick_reply"
+		}
+		if flowName == "" {
+			flowName = name
+		} else if flowName != name {
+			flowName = "mixed"
+		}
+
+		paramsJSON := strings.TrimSpace(b.RawParamsJSON)
+		if paramsJSON == "" {
+			var payload map[string]any
+			switch name {
+			case "cta_url":
+				payload = map[string]any{
+					"display_text": b.DisplayText,
+					"url":          b.URL,
+					"merchant_url": b.URL,
+				}
+			case "cta_copy":
+				code := b.CopyCode
+				if code == "" {
+					code = b.ID
+				}
+				payload = map[string]any{
+					"display_text": b.DisplayText,
+					"id":           b.ID,
+					"copy_code":    code,
+				}
+			default:
+				payload = map[string]any{
+					"display_text": b.DisplayText,
+					"id":           b.ID,
+				}
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal button params: %w", err)
+			}
+			paramsJSON = string(raw)
+		}
+
+		nfButtons = append(nfButtons, &waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+			Name:             proto.String(name),
+			ButtonParamsJSON: proto.String(paramsJSON),
+		})
+	}
+	if flowName == "" {
+		flowName = "mixed"
+	}
+
+	interactive := &waE2E.InteractiveMessage{
+		Body: &waE2E.InteractiveMessage_Body{
+			Text: proto.String(body),
+		},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons:           nfButtons,
+				MessageParamsJSON: proto.String(""),
+				MessageVersion:    proto.Int32(1),
+			},
+		},
+	}
+	if strings.TrimSpace(title) != "" {
+		interactive.Header = &waE2E.InteractiveMessage_Header{
+			Title:              proto.String(title),
+			HasMediaAttachment: proto.Bool(false),
+		}
+	}
+	if strings.TrimSpace(footer) != "" {
+		interactive.Footer = &waE2E.InteractiveMessage_Footer{
+			Text: proto.String(footer),
+		}
+	}
+
+	var msg *waE2E.Message
+	if opts.WrapViewOnce {
+		msg = &waE2E.Message{
+			ViewOnceMessage: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{
+					MessageContextInfo: &waE2E.MessageContextInfo{
+						DeviceListMetadataVersion: proto.Int32(2),
+					},
+					InteractiveMessage: interactive,
+				},
+			},
+		}
+	} else {
+		msg = &waE2E.Message{
+			MessageContextInfo: &waE2E.MessageContextInfo{
+				DeviceListMetadataVersion: proto.Int32(2),
+			},
+			InteractiveMessage: interactive,
+		}
+	}
+
+	nodes := []waBinary.Node{
+		{
+			Tag: "biz",
+			Content: []waBinary.Node{
+				{
+					Tag: "interactive",
+					Attrs: waBinary.Attrs{
+						"type": "native_flow",
+						"v":    "1",
+					},
+					Content: []waBinary.Node{
+						{
+							Tag: "native_flow",
+							Attrs: waBinary.Attrs{
+								"v":    "9",
+								"name": flowName,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if opts.IncludeBizBotNode {
+		nodes = append(nodes, waBinary.Node{
+			Tag: "bot",
+			Attrs: waBinary.Attrs{
+				"biz_bot": "1",
+			},
+		})
+	}
+
+	return msg, nodes, nil
+}
+
+// SendInteractiveButtons sends an experimental NativeFlow InteractiveMessage
+// via whatsmeow SendRequestExtra.AdditionalNodes.
+func SendInteractiveButtons(client *whatsmeow.Client, jid waTypes.JID, title, body, footer string, buttons []InteractiveButton, opts InteractiveOptions) (whatsmeow.SendResponse, error) {
+	msg, nodes, err := BuildInteractiveMessage(title, body, footer, buttons, opts)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return client.SendMessage(context.Background(), jid, msg, whatsmeow.SendRequestExtra{
+		AdditionalNodes: &nodes,
+	})
+}
+
+// SendInteractiveQuickReplies is a convenience wrapper around SendInteractiveButtons
+// for simple quick-reply buttons.
+func SendInteractiveQuickReplies(client *whatsmeow.Client, jid waTypes.JID, title, body, footer string, buttons []QuickReply, opts InteractiveOptions) (whatsmeow.SendResponse, error) {
+	items := make([]InteractiveButton, 0, len(buttons))
+	for _, b := range buttons {
+		items = append(items, InteractiveButton{
+			Name:        "quick_reply",
+			DisplayText: b.Text,
+			ID:          b.ID,
+		})
+	}
+	return SendInteractiveButtons(client, jid, title, body, footer, items, opts)
+}
+
 // RenderButtonsAsText is the fallback listing for clients without button support.
 func RenderButtonsAsText(buttons []QuickReply) string {
 	var b strings.Builder
@@ -62,18 +258,37 @@ func RenderButtonsAsText(buttons []QuickReply) string {
 
 // ExtractButtonID returns the chosen button ID, or "" for non-button messages.
 func ExtractButtonID(msg *waE2E.Message) string {
-	if msg == nil {
+	core := UnwrapMessage(msg)
+	if core == nil {
 		return ""
 	}
-	if br := msg.GetButtonsResponseMessage(); br != nil {
+	if br := core.GetButtonsResponseMessage(); br != nil {
 		return br.GetSelectedButtonID()
 	}
-	if tr := msg.GetTemplateButtonReplyMessage(); tr != nil {
+	if tr := core.GetTemplateButtonReplyMessage(); tr != nil {
 		return tr.GetSelectedID()
 	}
-	if ir := msg.GetInteractiveResponseMessage(); ir != nil {
+	if ir := core.GetInteractiveResponseMessage(); ir != nil {
 		if nf := ir.GetNativeFlowResponseMessage(); nf != nil {
-			return nf.GetParamsJSON()
+			raw := strings.TrimSpace(nf.GetParamsJSON())
+			if raw != "" {
+				var parsed struct {
+					ID            string `json:"id"`
+					SelectedRowID string `json:"selectedRowId"`
+				}
+				if json.Unmarshal([]byte(raw), &parsed) == nil {
+					if parsed.ID != "" {
+						return parsed.ID
+					}
+					if parsed.SelectedRowID != "" {
+						return parsed.SelectedRowID
+					}
+				}
+				return raw
+			}
+		}
+		if body := ir.GetBody(); body != nil && body.GetText() != "" {
+			return body.GetText()
 		}
 	}
 	return ""

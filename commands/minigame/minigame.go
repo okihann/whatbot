@@ -38,19 +38,19 @@ func init() {
 	handlers.RegisterInteractiveSessionHandler(handleMiniReply)
 
 	cmds := []types.Command{
-		{Name: "minigame", Category: "games", Description: "Open the NopeBot Web Arcade hub (12 playable HTML5 games + in-chat boards).", Execute: cmdArcade("snake")},
+		{Name: "minigame", Category: "games", RequiresWeb: true, Description: "Open the NopeBot Web Arcade hub (12 playable HTML5 games + in-chat boards).", Execute: cmdArcade("snake")},
 		{Name: "2048", Category: "games", Description: "Play 2048 right in chat (reply w/a/s/d) or in the Web Arcade!", Execute: cmd2048},
 		{Name: "minesweeper", Category: "games", Description: "Play 5x5 Minesweeper in chat (reply row,col like 2,3) or Web Arcade!", Execute: cmdMinesweeper},
-		{Name: "sudoku", Category: "games", Description: "Play Sudoku in the Web Arcade.", Execute: cmdArcade("sudoku")},
-		{Name: "snake", Category: "games", Description: "Play Snake in the Web Arcade.", Execute: cmdArcade("snake")},
-		{Name: "tetris", Category: "games", Description: "Play Tetris in the Web Arcade.", Execute: cmdArcade("tetris")},
-		{Name: "flappybird", Category: "games", Description: "Play Flappy Bird in the Web Arcade.", Execute: cmdArcade("flappybird")},
-		{Name: "breakout", Category: "games", Description: "Play Breakout in the Web Arcade.", Execute: cmdArcade("breakout")},
-		{Name: "dinorun", Category: "games", Description: "Play Dino Run in the Web Arcade.", Execute: cmdArcade("dinorun")},
-		{Name: "frogger", Category: "games", Description: "Play Frogger in the Web Arcade.", Execute: cmdArcade("frogger")},
-		{Name: "galaga", Category: "games", Description: "Play Galaga in the Web Arcade.", Execute: cmdArcade("galaga")},
-		{Name: "pacman", Category: "games", Description: "Play Pacman in the Web Arcade.", Execute: cmdArcade("pacman")},
-		{Name: "racing", Category: "games", Description: "Play Racing in the Web Arcade.", Execute: cmdArcade("racing")},
+		{Name: "sudoku", Category: "games", RequiresWeb: true, Description: "Play Sudoku in the Web Arcade.", Execute: cmdArcade("sudoku")},
+		{Name: "snake", Category: "games", RequiresWeb: true, Description: "Play Snake in the Web Arcade.", Execute: cmdArcade("snake")},
+		{Name: "tetris", Category: "games", RequiresWeb: true, Description: "Play Tetris in the Web Arcade.", Execute: cmdArcade("tetris")},
+		{Name: "flappybird", Category: "games", RequiresWeb: true, Description: "Play Flappy Bird in the Web Arcade.", Execute: cmdArcade("flappybird")},
+		{Name: "breakout", Category: "games", RequiresWeb: true, Description: "Play Breakout in the Web Arcade.", Execute: cmdArcade("breakout")},
+		{Name: "dinorun", Category: "games", RequiresWeb: true, Description: "Play Dino Run in the Web Arcade.", Execute: cmdArcade("dinorun")},
+		{Name: "frogger", Category: "games", RequiresWeb: true, Description: "Play Frogger in the Web Arcade.", Execute: cmdArcade("frogger")},
+		{Name: "galaga", Category: "games", RequiresWeb: true, Description: "Play Galaga in the Web Arcade.", Execute: cmdArcade("galaga")},
+		{Name: "pacman", Category: "games", RequiresWeb: true, Description: "Play Pacman in the Web Arcade.", Execute: cmdArcade("pacman")},
+		{Name: "racing", Category: "games", RequiresWeb: true, Description: "Play Racing in the Web Arcade.", Execute: cmdArcade("racing")},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)
@@ -155,12 +155,16 @@ func cmd2048(client *whatsmeow.Client, msg *events.Message, args []string) {
 	miniSessions[msg.Info.Chat.ToNonAD().String()] = s
 	miniMu.Unlock()
 
-	uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
-	gid := ""
-	if msg.Info.IsGroup {
-		gid = msg.Info.Chat.ToNonAD().String()
+	out := render2048(s.Board2048, 0)
+	if ai.IsWebServerRunning() {
+		uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
+		gid := ""
+		if msg.Info.IsGroup {
+			gid = msg.Info.Chat.ToNonAD().String()
+		}
+		out += "\n🌐 Web version: " + arcadeURL("2048", uid, gid)
 	}
-	utils.SendReply(client, msg.Info.Chat, render2048(s.Board2048, 0)+"\n🌐 Web version: "+arcadeURL("2048", uid, gid))
+	utils.SendReply(client, msg.Info.Chat, out)
 }
 
 func cmdMinesweeper(client *whatsmeow.Client, msg *events.Message, args []string) {

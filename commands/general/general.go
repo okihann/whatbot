@@ -53,7 +53,7 @@ func init() {
 		{Name: "setgender", Category: "general", Description: "Set your profile gender. Usage: .setgender <male|female|other>", Execute: cmdSetGender},
 		{Name: "setbio", Category: "general", Description: "Set your profile bio. Usage: .setbio <text>", Execute: cmdSetBio},
 		{Name: "setprefix", Category: "general", Description: "Set a personal command prefix. Usage: .setprefix <symbol|reset>", Execute: cmdSetPrefix},
-		{Name: "linkaccount", Aliases: []string{"weblogin"}, Category: "general", Description: "Get your WhatsApp Web UI / Arcade link.", Execute: cmdWebLogin},
+		{Name: "linkaccount", Aliases: []string{"weblogin"}, Category: "general", RequiresWeb: true, Description: "Get your WhatsApp Web UI / Arcade link.", Execute: cmdWebLogin},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)

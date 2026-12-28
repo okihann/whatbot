@@ -55,6 +55,8 @@ func init() {
 		{Name: "gostats", Category: "owner", OwnerOnly: true, Description: "Show Go runtime memory, goroutines, and GC stats.", Execute: cmdGoStats},
 		{Name: "msgstats", Aliases: []string{"stats"}, Category: "owner", OwnerOnly: true, Description: "Show bot message/command throughput and SQLite WAL stats.", Execute: cmdMsgStats},
 		{Name: "web", Aliases: []string{"website", "webui"}, Category: "owner", OwnerOnly: true, Description: "Toggle the web server (WhatsApp Web UI, Arcade, and API) on or off. Usage: .web [on|off|toggle|status]", Usage: ".web [on|off|toggle|status]", Execute: cmdWebServer},
+		{Name: "storage", Aliases: []string{"disk", "cleanup"}, Category: "owner", OwnerOnly: true, Description: "Inspect disk usage or prune cached web media and old DB rows. Usage: .storage [status|clean|purge]", Usage: ".storage [status|clean|purge]", Execute: cmdStorage},
+		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|bizbot|viewonce|legacy|all]", Usage: ".testbtn [native|bizbot|viewonce|legacy|all]", Execute: cmdTestButtons},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)
@@ -166,7 +168,10 @@ func cmdJadiBot(client *whatsmeow.Client, msg *events.Message, args []string) {
 			if encErr != nil {
 				return
 			}
-			caption := fmt.Sprintf("📱 *Sequential QR Pairing (%s)*\nScan with WhatsApp → Linked Devices within 90s.\nWeb link: %s/pair/%s", label, publicBaseURL(), pairToken)
+			caption := fmt.Sprintf("📱 *Sequential QR Pairing (%s)*\nScan with WhatsApp → Linked Devices within 90s.", label)
+			if ai.IsWebServerRunning() {
+				caption += fmt.Sprintf("\nWeb link: %s/pair/%s", publicBaseURL(), pairToken)
+			}
 			_, _ = utils.SendImageData(context.Background(), client, chatJID, encoded.PNG(), "image/png", caption)
 		},
 		OnDone: func(t pairing.Ticket) {
@@ -186,14 +191,17 @@ func cmdJadiBot(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	pairToken = ticket.Token
 
-	pairURL := fmt.Sprintf("%s/pair/%s", publicBaseURL(), ticket.Token)
 	posText := "Slot *#1* — generating QR right now!"
 	if ticket.Position > 0 {
 		posText = fmt.Sprintf("Slot *#%d in queue* — QR will be generated automatically once the previous buyer finishes.", ticket.Position+1)
 	}
+	webLine := ""
+	if ai.IsWebServerRunning() {
+		webLine = fmt.Sprintf("\n• *Buyer Pairing Page:* %s/pair/%s", publicBaseURL(), ticket.Token)
+	}
 	utils.SendReply(client, chatJID, fmt.Sprintf(
-		"🎟️ *Sequential QR Pairing Queued*\n• *Label:* %s\n• *Status:* %s\n• *Buyer Pairing Page:* %s\n• *Ticket:* `%s`",
-		ticket.Label, posText, pairURL, ticket.Token[:8],
+		"🎟️ *Sequential QR Pairing Queued*\n• *Label:* %s\n• *Status:* %s%s\n• *Ticket:* `%s`",
+		ticket.Label, posText, webLine, ticket.Token[:8],
 	))
 }
 
@@ -253,9 +261,13 @@ func cmdBotInfo(client *whatsmeow.Client, msg *events.Message, args []string) {
 	uptime := time.Since(handlers.BotStartTime()).Round(time.Second)
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
+	webStatus := "OFF (`.web on` to enable)"
+	if ai.IsWebServerRunning() {
+		webStatus = publicBaseURL()
+	}
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
 		"╭─〔 *%s* 〕\n│ • *Platform:* Android Companion (View-Once Ready)\n│ • *Runtime:* %s\n│ • *Commands:* %d\n│ • *Memory:* %.1f MB\n│ • *Goroutines:* %d\n│ • *SQLite:* Sequential WAL\n│ • *Web UI:* %s\n╰──────────",
-		botName, uptime, len(handlers.PrimaryCommands), float64(m.Alloc)/1024/1024, runtime.NumGoroutine(), publicBaseURL(),
+		botName, uptime, len(handlers.PrimaryCommands), float64(m.Alloc)/1024/1024, runtime.NumGoroutine(), webStatus,
 	))
 }
 
@@ -677,5 +689,174 @@ func cmdWebServer(client *whatsmeow.Client, msg *events.Message, args []string) 
 		}
 	default:
 		utils.SendReply(client, msg.Info.Chat, "Usage: `.web [on|off|toggle|status]`")
+	}
+}
+
+func formatStorageReport(u db.StorageUsage, policy db.StoragePolicy) string {
+	return fmt.Sprintf(
+		"💾 *Bot Storage Usage*\n"+
+			"• `db/webmedia`: `%s` (%d files, cap `%s`)\n"+
+			"• `db/webchat.db`: `%s` (cap `%d` msgs)\n"+
+			"• `db/session.db`: `%s`\n"+
+			"• `db/botdata.db`: `%s`\n"+
+			"• `db/conversations`: `%s`\n"+
+			"• `bin_cache`: `%s`\n"+
+			"• `temp`: `%s`\n"+
+			"• `workspace`: `%s`\n"+
+			"• *Total:* `%s`\n\n"+
+			"Commands: `.storage clean` (prune old cache/DB) • `.storage purge` (wipe all cached web media)",
+		db.FormatBytes(u.WebMediaBytes), u.WebMediaFiles, db.FormatBytes(policy.MaxMediaBytes),
+		db.FormatBytes(u.WebChatDBBytes), policy.MaxMessages,
+		db.FormatBytes(u.SessionDBBytes),
+		db.FormatBytes(u.BotDataDBBytes),
+		db.FormatBytes(u.ConversationsBytes),
+		db.FormatBytes(u.BinCacheBytes),
+		db.FormatBytes(u.TempBytes),
+		db.FormatBytes(u.WorkspaceBytes),
+		db.FormatBytes(u.TotalBytes),
+	)
+}
+
+func cmdStorage(client *whatsmeow.Client, msg *events.Message, args []string) {
+	action := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	policy := db.DefaultStoragePolicyFromEnv()
+
+	switch action {
+	case "", "status", "info":
+		u := db.MeasureStorage("db")
+		utils.SendReply(client, msg.Info.Chat, formatStorageReport(u, policy))
+
+	case "clean", "prune":
+		var res db.StoragePruneResult
+		if cs := db.GetDefaultChatStore(); cs != nil {
+			res = cs.PruneStorage(policy)
+		}
+		tmpFiles, tmpBytes := db.SweepStaleTempFiles(1 * time.Hour)
+		if bs := db.GetBotStore(); bs != nil {
+			bs.Checkpoint()
+		}
+		u := db.MeasureStorage("db")
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
+			"🧹 *Storage Cleanup Complete*\n"+
+				"• Media files pruned: `%d` (`%s`)\n"+
+				"• Old messages pruned: `%d`\n"+
+				"• Stale media refs cleared: `%d`\n"+
+				"• Temp items removed: `%d` (`%s`)\n\n%s",
+			res.FilesRemoved, db.FormatBytes(res.BytesFreed),
+			res.MessagesDeleted,
+			res.MediaProtosCleared,
+			tmpFiles, db.FormatBytes(tmpBytes),
+			formatStorageReport(u, policy),
+		))
+
+	case "purge", "media", "clear":
+		var res db.StoragePruneResult
+		if cs := db.GetDefaultChatStore(); cs != nil {
+			res = cs.PurgeWebMedia()
+		}
+		tmpFiles, tmpBytes := db.SweepStaleTempFiles(0)
+		if bs := db.GetBotStore(); bs != nil {
+			bs.Checkpoint()
+		}
+		u := db.MeasureStorage("db")
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
+			"🗑️ *Web Media Cache Purged*\n"+
+				"• Media files removed: `%d` (`%s`)\n"+
+				"• DB media refs cleared & vacuumed: `%d`\n"+
+				"• Temp items removed: `%d` (`%s`)\n\n%s",
+			res.FilesRemoved, db.FormatBytes(res.BytesFreed),
+			res.MediaProtosCleared,
+			tmpFiles, db.FormatBytes(tmpBytes),
+			formatStorageReport(u, policy),
+		))
+
+	default:
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.storage [status|clean|purge]`")
+	}
+}
+
+func cmdTestButtons(client *whatsmeow.Client, msg *events.Message, args []string) {
+	mode := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	if mode == "" {
+		mode = "native"
+	}
+
+	nativeButtons := []utils.InteractiveButton{
+		{Name: "quick_reply", DisplayText: "🏓 Ping", ID: ".ping"},
+		{Name: "quick_reply", DisplayText: "💾 Storage", ID: ".storage"},
+		{Name: "cta_copy", DisplayText: "📋 Copy Code", ID: "copy_test", CopyCode: "NOPEBOT-TEST"},
+		{Name: "cta_url", DisplayText: "🌐 Open GitHub", URL: "https://github.com/okihann/whatbot"},
+	}
+	legacyButtons := []utils.QuickReply{
+		{ID: ".ping", Text: "🏓 Ping"},
+		{ID: ".storage", Text: "💾 Storage"},
+	}
+
+	sendVariant := func(variant string) error {
+		switch variant {
+		case "native":
+			_, err := utils.SendInteractiveButtons(
+				client, msg.Info.Chat,
+				"🧪 Interactive Button Test (native)",
+				"Tap a button below to test NativeFlow rendering (<biz><interactive>).",
+				"Experimental • whatsmeow AdditionalNodes",
+				nativeButtons,
+				utils.InteractiveOptions{},
+			)
+			return err
+		case "bizbot":
+			_, err := utils.SendInteractiveButtons(
+				client, msg.Info.Chat,
+				"🧪 Interactive Button Test (bizbot)",
+				"Tap a button below to test NativeFlow rendering (<biz> + <bot biz_bot=\"1\"/>).",
+				"Experimental • biz_bot workaround",
+				nativeButtons,
+				utils.InteractiveOptions{IncludeBizBotNode: true},
+			)
+			return err
+		case "viewonce", "vo":
+			_, err := utils.SendInteractiveButtons(
+				client, msg.Info.Chat,
+				"🧪 Interactive Button Test (viewonce)",
+				"Tap a button below to test ViewOnce-wrapped NativeFlow rendering.",
+				"Experimental • ViewOnce wrapper",
+				nativeButtons,
+				utils.InteractiveOptions{IncludeBizBotNode: true, WrapViewOnce: true},
+			)
+			return err
+		case "legacy":
+			_, err := utils.SendButtons(
+				client, msg.Info.Chat,
+				"🧪 Legacy ButtonsMessage Test",
+				"Tap a button below to test legacy ButtonsMessage rendering.",
+				"Legacy ButtonsMessage",
+				legacyButtons,
+			)
+			return err
+		default:
+			return fmt.Errorf("unknown mode %q", variant)
+		}
+	}
+
+	if mode == "all" {
+		var results []string
+		for _, v := range []string{"native", "bizbot", "viewonce", "legacy"} {
+			if err := sendVariant(v); err != nil {
+				results = append(results, fmt.Sprintf("• `%s`: ❌ %v", v, err))
+			} else {
+				results = append(results, fmt.Sprintf("• `%s`: ✅ sent", v))
+			}
+		}
+		utils.SendReply(client, msg.Info.Chat, "🧪 *Button Test Results*\n"+strings.Join(results, "\n")+"\n\nCheck which variant(s) render on Android, iOS, and Web.")
+		return
+	}
+
+	if mode != "native" && mode != "bizbot" && mode != "viewonce" && mode != "vo" && mode != "legacy" {
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.testbtn [native|bizbot|viewonce|legacy|all]`")
+		return
+	}
+
+	if err := sendVariant(mode); err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` button test: %v", mode, err))
 	}
 }

@@ -585,6 +585,8 @@ var commandDescriptions = map[string]CommandDesc{
 	"jadibot":           {EN: "Queue a sequential Android Companion QR pairing slot.", ID: "Antrekan slot pairing QR Android Companion baru."},
 	"lockjadibot":       {EN: "Lock or unlock .jadibot pairing. Usage: .lockjadibot on|off", ID: "Kunci atau buka fitur pairing .jadibot. Contoh: .lockjadibot on|off"},
 	"web":               {EN: "Toggle the web server (WhatsApp Web UI, Arcade, and API) on or off. Usage: .web [on|off|toggle|status]", ID: "Nyalakan atau matikan website/server web bot. Contoh: .web [on|off|toggle|status]"},
+	"storage":           {EN: "Inspect disk usage or clean cached web media and old DB rows. Usage: .storage [status|clean|purge]", ID: "Cek penggunaan penyimpanan atau bersihkan cache media web & DB lama. Contoh: .storage [status|clean|purge]"},
+	"testbtn":           {EN: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|bizbot|viewonce|legacy|all]", ID: "Kirim pesan uji coba tombol interaktif NativeFlow. Contoh: .testbtn [native|bizbot|viewonce|legacy|all]"},
 	"trackbot":          {EN: "List all active linked bot tenants and QR queue status.", ID: "Lihat semua akun bot aktif dan status antrean QR."},
 	"eval":              {EN: "Evaluate message properties for debugging.", ID: "Evaluasi properti pesan untuk debugging."},
 	"ytversion":         {EN: "Check the embedded yt-dlp version.", ID: "Cek versi yt-dlp yang tertanam di bot."},

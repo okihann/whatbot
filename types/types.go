@@ -16,6 +16,7 @@ type Command struct {
 	BotAdmin    bool
 	OwnerOnly   bool
 	NSFW        bool
+	RequiresWeb bool
 	Execute     func(client *whatsmeow.Client, msg *events.Message, args []string)
 }
 

@@ -78,6 +78,8 @@ type Hub struct {
 	mediaFetchMu      sync.Mutex
 	mediaInFlight     map[string]chan struct{}
 	mediaRetryWaiters map[string]chan *events.MediaRetry
+
+	webActiveFn func() bool
 }
 
 type groupNameEntry struct {
@@ -118,6 +120,30 @@ func (h *Hub) SetPairingQueue(q *pairing.Queue) {
 	h.mu.Lock()
 	h.pairQueue = q
 	h.mu.Unlock()
+}
+
+// SetWebActiveFunc registers a predicate reporting whether the HTTP Web UI
+// server is currently running. When unset, defaults to true (test compatibility).
+func (h *Hub) SetWebActiveFunc(fn func() bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.webActiveFn = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) isWebActive() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.RLock()
+	fn := h.webActiveFn
+	h.mu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn()
 }
 
 func (h *Hub) Subscribe() (chan SSEEvent, func()) {
@@ -616,11 +642,14 @@ func (h *Hub) IngestMessage(client *whatsmeow.Client, msg *events.Message) {
 		ts = time.Now().Unix()
 	}
 
+	webActive := h.isWebActive()
 	var mediaProto []byte
 	var thumbPath string
 	if msgType != "text" {
-		mediaProto = marshalMediaProto(core)
-		thumbPath = h.saveMediaThumb(acct, msg.Info.ID, core)
+		if webActive {
+			thumbPath = h.saveMediaThumb(acct, msg.Info.ID, core)
+		}
+		mediaProto = marshalMediaProto(core, thumbPath != "")
 	}
 
 	stored := db.StoredMessage{
@@ -647,11 +676,13 @@ func (h *Hub) IngestMessage(client *whatsmeow.Client, msg *events.Message) {
 	h.store.Flush()
 	h.Broadcast("message", stored)
 
-	// Automatically download and persist media (especially view-once & sound stickers)
-	// asynchronously so the Web UI can display them permanently.
-	if utils.HasDownloadableMedia(core) {
+	// Only eagerly persist ephemeral/special media (view-once and sound stickers)
+	// when the Web UI server is actively running. Regular photos, videos, audio,
+	// stickers, and documents are fetched lazily on demand via handleMedia so
+	// db/webmedia does not grow unboundedly in the background.
+	if webActive && utils.HasDownloadableMedia(core) && (isVO || msgType == "sound_sticker") {
 		fileLen := utils.MediaFileLength(core)
-		if isVO || fileLen == 0 || fileLen <= maxWebAutoDownloadBytes {
+		if fileLen == 0 || fileLen <= maxWebAutoDownloadBytes {
 			go h.captureMediaForWeb(client, acct, stored.ChatJID, stored.MsgID, core, mimeType)
 		}
 	}
@@ -776,11 +807,33 @@ func updateMediaDirectPath(core *waE2E.Message, directPath string) {
 	}
 }
 
-func marshalMediaProto(core *waE2E.Message) []byte {
+func marshalMediaProto(core *waE2E.Message, stripThumb bool) []byte {
 	if core == nil || !utils.HasDownloadableMedia(core) {
 		return nil
 	}
-	b, err := proto.Marshal(core)
+	target := core
+	if stripThumb && len(extractMediaThumbnail(core)) > 0 {
+		cloned, ok := proto.Clone(core).(*waE2E.Message)
+		if ok && cloned != nil {
+			if cloned.ImageMessage != nil {
+				cloned.ImageMessage.JPEGThumbnail = nil
+			}
+			if cloned.InstantImageMessage != nil {
+				cloned.InstantImageMessage.JPEGThumbnail = nil
+			}
+			if cloned.VideoMessage != nil {
+				cloned.VideoMessage.JPEGThumbnail = nil
+			}
+			if cloned.PtvMessage != nil {
+				cloned.PtvMessage.JPEGThumbnail = nil
+			}
+			if cloned.DocumentMessage != nil {
+				cloned.DocumentMessage.JPEGThumbnail = nil
+			}
+			target = cloned
+		}
+	}
+	b, err := proto.Marshal(target)
 	if err != nil {
 		return nil
 	}
@@ -874,9 +927,30 @@ func (h *Hub) DownloadMessageMediaOnDemand(
 		close(doneCh)
 	}()
 
+	fallbackThumb := func(decoded *waE2E.Message) (string, string, bool, bool) {
+		if wantAudio {
+			return "", "", false, false
+		}
+		if msg.ThumbPath != "" {
+			return msg.ThumbPath, "image/jpeg", true, true
+		}
+		if decoded == nil && len(msg.MediaProto) > 0 {
+			var tmp waE2E.Message
+			if proto.Unmarshal(msg.MediaProto, &tmp) == nil {
+				decoded = &tmp
+			}
+		}
+		if decoded != nil {
+			if rel := h.saveMediaThumb(acct, msg.MsgID, decoded); rel != "" {
+				return rel, "image/jpeg", true, true
+			}
+		}
+		return "", "", false, false
+	}
+
 	if len(msg.MediaProto) == 0 || client == nil || !client.IsConnected() {
-		if !wantAudio && msg.ThumbPath != "" {
-			return msg.ThumbPath, "image/jpeg", true, nil
+		if rel, mime, isT, ok := fallbackThumb(nil); ok {
+			return rel, mime, isT, nil
 		}
 		return "", "", false, fmt.Errorf("media not available for on-demand download")
 	}
@@ -937,8 +1011,8 @@ func (h *Hub) DownloadMessageMediaOnDemand(
 	}
 
 	if dlErr != nil || len(data) == 0 {
-		if !wantAudio && msg.ThumbPath != "" {
-			return msg.ThumbPath, "image/jpeg", true, nil
+		if rel, mime, isT, ok := fallbackThumb(&core); ok {
+			return rel, mime, isT, nil
 		}
 		if dlErr != nil {
 			return "", "", false, dlErr
@@ -1145,11 +1219,14 @@ func (h *Hub) IngestHistorySync(client *whatsmeow.Client, evt *events.HistorySyn
 				}
 			}
 
+			webActive := h.isWebActive()
 			var mediaProto []byte
 			var thumbPath string
 			if msgType != "text" {
-				mediaProto = marshalMediaProto(core)
-				thumbPath = h.saveMediaThumb(acct, key.GetID(), core)
+				if webActive {
+					thumbPath = h.saveMediaThumb(acct, key.GetID(), core)
+				}
+				mediaProto = marshalMediaProto(core, thumbPath != "")
 			}
 
 			h.store.RecordMessage(db.StoredMessage{

@@ -365,3 +365,59 @@ func TestOldMessagesRepairAndHistoricalMediaFallback(t *testing.T) {
 		t.Fatalf("expected phone-sent DM to route to DestinationJID %s, got %+v", destJID.String(), destMsgs)
 	}
 }
+
+func TestWebOffSkipsDiskMediaWritesAndSupportsOnDemandThumb(t *testing.T) {
+	dir := t.TempDir()
+	mediaRoot := filepath.Join(dir, "webmedia")
+	chatStore, err := db.OpenChatStore(filepath.Join(dir, "webchat.db"), mediaRoot)
+	if err != nil {
+		t.Fatalf("OpenChatStore: %v", err)
+	}
+	defer chatStore.Close()
+
+	webOn := false
+	hub := NewHub(chatStore, nil, &mockAccountManager{})
+	hub.SetWebActiveFunc(func() bool { return webOn })
+	cli := newTestFakeClient("628111000")
+
+	fakeJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xFF, 0xD9}
+	peerJID := waTypes.NewJID("628555999000", waTypes.DefaultUserServer)
+
+	hub.IngestMessage(cli, &events.Message{
+		Info: waTypes.MessageInfo{
+			MessageSource: waTypes.MessageSource{
+				Chat:   peerJID,
+				Sender: peerJID,
+			},
+			ID:        "WEBOFF-IMG-1",
+			PushName:  "Eve",
+			Timestamp: time.Unix(1700007000, 0),
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:       proto.String("Sent while web is off"),
+				Mimetype:      proto.String("image/jpeg"),
+				DirectPath:    proto.String("/v/t62.7118-24/offline"),
+				JPEGThumbnail: fakeJPEG,
+			},
+		},
+	})
+
+	// While web is OFF, zero files must be written to db/webmedia!
+	u := db.MeasureStorage(dir)
+	if u.WebMediaFiles != 0 || u.WebMediaBytes != 0 {
+		t.Fatalf("expected 0 webmedia files while web is OFF, got %d files (%d bytes)", u.WebMediaFiles, u.WebMediaBytes)
+	}
+
+	// Turning web ON later and requesting the media while offline still serves the embedded thumbnail on demand!
+	webOn = true
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/wa/media/628111000/WEBOFF-IMG-1", nil)
+	hub.handleMedia(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on-demand thumbnail fallback, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Media-Fallback") != "thumbnail" || rec.Body.Len() != len(fakeJPEG) {
+		t.Fatalf("unexpected thumbnail fallback response: header=%q len=%d", rec.Header().Get("X-Media-Fallback"), rec.Body.Len())
+	}
+}

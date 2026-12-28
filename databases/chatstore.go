@@ -92,14 +92,16 @@ func NormalizeUnixSeconds(ts int64) int64 {
 }
 
 type writeOp struct {
-	fn   func(tx *sql.Tx) error
-	done chan struct{}
+	fn    func(tx *sql.Tx) error
+	rawFn func(conn *sql.DB)
+	done  chan struct{}
 }
 
 // ChatStore persists chats, contacts, and messages into a dedicated sequential-WAL
 // SQLite database with a batched background writer goroutine.
 type ChatStore struct {
 	db            *sql.DB
+	dbPath        string
 	mediaRoot     string
 	writes        chan writeOp
 	stopCh        chan struct{}
@@ -107,6 +109,25 @@ type ChatStore struct {
 	closeOnce     sync.Once
 	closed        atomic.Bool
 	pendingWrites atomic.Int64
+}
+
+var (
+	defaultChatStoreMu sync.RWMutex
+	defaultChatStore   *ChatStore
+)
+
+// SetDefaultChatStore registers the process-wide ChatStore for commands such as .storage.
+func SetDefaultChatStore(cs *ChatStore) {
+	defaultChatStoreMu.Lock()
+	defaultChatStore = cs
+	defaultChatStoreMu.Unlock()
+}
+
+// GetDefaultChatStore returns the active ChatStore, or nil if not initialized yet.
+func GetDefaultChatStore() *ChatStore {
+	defaultChatStoreMu.RLock()
+	defer defaultChatStoreMu.RUnlock()
+	return defaultChatStore
 }
 
 // OpenChatStore initializes db/webchat.db and its sequential batch writer.
@@ -119,6 +140,9 @@ func OpenChatStore(dbPath, mediaRoot string) (*ChatStore, error) {
 		conn.Close()
 		return nil, fmt.Errorf("create web media dir: %w", err)
 	}
+
+	// Enable incremental auto-vacuum on new databases so pruned rows return pages to the OS.
+	_, _ = conn.Exec(`PRAGMA auto_vacuum=INCREMENTAL;`)
 
 	schema := `
 	CREATE TABLE IF NOT EXISTS chats (
@@ -186,6 +210,7 @@ func OpenChatStore(dbPath, mediaRoot string) (*ChatStore, error) {
 
 	cs := &ChatStore{
 		db:        conn,
+		dbPath:    dbPath,
 		mediaRoot: mediaRoot,
 		writes:    make(chan writeOp, writeQueueSize),
 		stopCh:    make(chan struct{}),
@@ -213,23 +238,32 @@ func (cs *ChatStore) writeLoop() {
 			return
 		}
 		var drained int64
-		tx, err := cs.db.Begin()
-		if err == nil {
-			for _, op := range batch {
-				if op.fn != nil {
-					drained++
-					if opErr := op.fn(tx); opErr != nil {
-						fmt.Printf("[WEBCHAT] write error: %v\n", opErr)
+		hasTxOps := false
+		for _, op := range batch {
+			if op.fn != nil {
+				hasTxOps = true
+				break
+			}
+		}
+		if hasTxOps {
+			tx, err := cs.db.Begin()
+			if err == nil {
+				for _, op := range batch {
+					if op.fn != nil {
+						drained++
+						if opErr := op.fn(tx); opErr != nil {
+							fmt.Printf("[WEBCHAT] write error: %v\n", opErr)
+						}
 					}
 				}
-			}
-			if commitErr := tx.Commit(); commitErr != nil {
-				fmt.Printf("[WEBCHAT] commit error: %v\n", commitErr)
-			}
-		} else {
-			for _, op := range batch {
-				if op.fn != nil {
-					drained++
+				if commitErr := tx.Commit(); commitErr != nil {
+					fmt.Printf("[WEBCHAT] commit error: %v\n", commitErr)
+				}
+			} else {
+				for _, op := range batch {
+					if op.fn != nil {
+						drained++
+					}
 				}
 			}
 		}
@@ -237,6 +271,9 @@ func (cs *ChatStore) writeLoop() {
 			cs.pendingWrites.Add(-drained)
 		}
 		for _, op := range batch {
+			if op.rawFn != nil {
+				op.rawFn(cs.db)
+			}
 			if op.done != nil {
 				close(op.done)
 			}
@@ -247,6 +284,14 @@ func (cs *ChatStore) writeLoop() {
 	for {
 		select {
 		case op := <-cs.writes:
+			if op.rawFn != nil {
+				flush()
+				op.rawFn(cs.db)
+				if op.done != nil {
+					close(op.done)
+				}
+				continue
+			}
 			batch = append(batch, op)
 			// Immediately flush explicit sync/flush markers or full batches.
 			if op.done != nil || len(batch) >= writeBatchLimit {
@@ -263,6 +308,14 @@ func (cs *ChatStore) writeLoop() {
 			for {
 				select {
 				case op := <-cs.writes:
+					if op.rawFn != nil {
+						flush()
+						op.rawFn(cs.db)
+						if op.done != nil {
+							close(op.done)
+						}
+						continue
+					}
 					batch = append(batch, op)
 					if len(batch) >= writeBatchLimit {
 						flush()

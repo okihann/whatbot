@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -148,6 +150,9 @@ func (m *botAccountManager) RemoveAccount(accountID string) error {
 	if bs := db.GetBotStore(); bs != nil && userNum != "" {
 		_ = bs.DeleteTenant(userNum)
 	}
+	if cs := db.GetDefaultChatStore(); cs != nil && userNum != "" {
+		cs.DeleteAccountData(userNum)
+	}
 	return nil
 }
 
@@ -172,11 +177,13 @@ func configureAndroidCompanion() {
 	if store.DeviceProps != nil {
 		store.DeviceProps.Os = proto.String("Android")
 		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_ANDROID_PHONE.Enum()
-		store.DeviceProps.RequireFullSync = proto.Bool(true)
+		// Request recent history only (with OnDemandReady) so pairing doesn't dump
+		// gigabytes of year-old history into db/webchat.db when Web UI is off.
+		store.DeviceProps.RequireFullSync = proto.Bool(false)
 		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
-			FullSyncDaysLimit:             proto.Uint32(365),
-			FullSyncSizeMbLimit:           proto.Uint32(1024),
-			StorageQuotaMb:                proto.Uint32(1024),
+			FullSyncDaysLimit:             proto.Uint32(30),
+			FullSyncSizeMbLimit:           proto.Uint32(64),
+			StorageQuotaMb:                proto.Uint32(128),
 			InlineInitialPayloadInE2EeMsg: proto.Bool(true),
 			OnDemandReady:                 proto.Bool(true),
 			SupportGroupHistory:           proto.Bool(true),
@@ -218,7 +225,7 @@ func attachClientHandlers(client *whatsmeow.Client) {
 		case *events.Connected:
 			fmt.Printf("\n✅ Bot %s is live and connected!\n", client.Store.ID)
 			registerClient(client)
-			if webHub != nil {
+			if webHub != nil && ai.IsWebServerRunning() {
 				go webHub.SyncAccount(client)
 			}
 		case *events.Disconnected:
@@ -379,6 +386,72 @@ func startTenantExpiryReaper(stopCh <-chan struct{}, mgr *botAccountManager) {
 	}()
 }
 
+func syncAllClientsForWeb() {
+	if webHub == nil {
+		return
+	}
+	for _, c := range snapshotClients() {
+		go webHub.SyncAccount(c)
+	}
+}
+
+func runStorageCleanup(chatStore *db.ChatStore, botStore *db.BotStore, sessionDB *sql.DB, policy db.StoragePolicy, purgeMedia bool) db.StoragePruneResult {
+	var res db.StoragePruneResult
+	if chatStore != nil {
+		if purgeMedia {
+			res = chatStore.PurgeWebMedia()
+		} else {
+			res = chatStore.PruneStorage(policy)
+		}
+	}
+	tempRemoved, tempFreed := db.SweepStaleTempFiles(1 * time.Hour)
+	res.TempFilesRemoved = tempRemoved
+	res.TempBytesFreed = tempFreed
+	if botStore != nil {
+		botStore.Checkpoint()
+	}
+	if sessionDB != nil {
+		db.CheckpointWAL(sessionDB)
+	}
+	return res
+}
+
+func startStorageMaintenance(stopCh <-chan struct{}, chatStore *db.ChatStore, botStore *db.BotStore, sessionDB *sql.DB, policy db.StoragePolicy) {
+	go func() {
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				res := runStorageCleanup(chatStore, botStore, sessionDB, policy, false)
+				if res.FilesRemoved > 0 || res.MessagesDeleted > 0 || res.MediaProtosCleared > 0 || res.TempFilesRemoved > 0 {
+					fmt.Printf("🧹 [STORAGE] Pruned %d webmedia files (%s), %d old msgs, %d media_protos, %d temp files (%s)\n",
+						res.FilesRemoved, db.FormatBytes(res.BytesFreed),
+						res.MessagesDeleted, res.MediaProtosCleared,
+						res.TempFilesRemoved, db.FormatBytes(res.TempBytesFreed))
+				}
+			}
+		}
+	}()
+}
+
+func printStorageSummary(dbDir string) {
+	u := db.MeasureStorage(dbDir)
+	fmt.Println("\n--- Storage Usage Breakdown ---")
+	fmt.Printf("  db/webmedia      : %s (%d files)\n", db.FormatBytes(u.WebMediaBytes), u.WebMediaFiles)
+	fmt.Printf("  db/webchat.db    : %s\n", db.FormatBytes(u.WebChatDBBytes))
+	fmt.Printf("  db/session.db    : %s\n", db.FormatBytes(u.SessionDBBytes))
+	fmt.Printf("  db/botdata.db    : %s\n", db.FormatBytes(u.BotDataDBBytes))
+	fmt.Printf("  db/conversations : %s\n", db.FormatBytes(u.ConversationsBytes))
+	fmt.Printf("  bin_cache        : %s\n", db.FormatBytes(u.BinCacheBytes))
+	fmt.Printf("  temp             : %s\n", db.FormatBytes(u.TempBytes))
+	fmt.Printf("  workspace        : %s\n", db.FormatBytes(u.WorkspaceBytes))
+	fmt.Printf("  TOTAL            : %s\n", db.FormatBytes(u.TotalBytes))
+	fmt.Println("-------------------------------")
+}
+
 func startWebServer() {
 	if err := ai.StartWebServer(); err != nil {
 		fmt.Printf("⚠️ [WEB] %v\n", err)
@@ -435,6 +508,7 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("FATAL: Could not open webchat SQLite: %v", err))
 	}
+	db.SetDefaultChatStore(chatStore)
 
 	// 3. Dedicated sequential WAL SQLite for tenants, pairing queue, profiles, groups, and games.
 	botStore, err := db.OpenBotStore(filepath.Join(dbPath, "botdata.db"))
@@ -442,6 +516,14 @@ func main() {
 		panic(fmt.Sprintf("FATAL: Could not open botdata SQLite: %v", err))
 	}
 	db.SetBotStore(botStore)
+
+	// Enforce bounded disk storage on startup so previously accumulated webmedia/WAL/temp files are reclaimed immediately.
+	storagePolicy := db.DefaultStoragePolicyFromEnv()
+	if bootRes := runStorageCleanup(chatStore, botStore, sessionDB, storagePolicy, false); bootRes.FilesRemoved > 0 || bootRes.MessagesDeleted > 0 || bootRes.MediaProtosCleared > 0 || bootRes.TempFilesRemoved > 0 {
+		fmt.Printf("🧹 [STORAGE] Startup cleanup freed %s (%d media files, %d old msgs, %d media_protos, %d temp items)\n",
+			db.FormatBytes(bootRes.BytesFreed+bootRes.TempBytesFreed),
+			bootRes.FilesRemoved, bootRes.MessagesDeleted, bootRes.MediaProtosCleared, bootRes.TempFilesRemoved)
+	}
 
 	dbContainer = sqlstore.NewWithDB(sessionDB, "sqlite", dbLog)
 	if err := dbContainer.Upgrade(context.Background()); err != nil {
@@ -451,6 +533,7 @@ func main() {
 	accountMgr := &botAccountManager{}
 	webHub = web.NewHub(chatStore, sessionDB, accountMgr)
 	webHub.SetBotStore(botStore)
+	webHub.SetWebActiveFunc(ai.IsWebServerRunning)
 	web.SetDefaultHub(webHub)
 
 	// 4. Strict FIFO Sequential QR Pairing Queue (90s timeout per slot) for selling bots.
@@ -467,7 +550,10 @@ func main() {
 
 	// Register WhatsApp Web UI + Sequential /pair/{token} + Arcade /games + AI API routes.
 	// WEB_ENABLED controls whether the HTTP server starts automatically on boot (default: false).
-	ai.SetServerMount(webHub.Mount)
+	ai.SetServerMount(func(mux *http.ServeMux) {
+		webHub.Mount(mux)
+		go syncAllClientsForWeb()
+	})
 	if ai.AppConfig.WebEnabled {
 		startWebServer()
 	} else {
@@ -481,6 +567,7 @@ func main() {
 	groupadmin.StartGroupScheduler(stopBg, snapshotClients)
 	market.StartMarketMonitor(stopBg, snapshotClients)
 	startTenantExpiryReaper(stopBg, accountMgr)
+	startStorageMaintenance(stopBg, chatStore, botStore, sessionDB, storagePolicy)
 
 	devices, err := dbContainer.GetAllDevices(context.Background())
 	if err != nil {
@@ -506,18 +593,22 @@ func main() {
 		fmt.Printf("WhatsApp Web UI (Android Companion): OFF (type 'web on' or send '.web on' to start on %s)\n", ai.AppConfig.ServerPort)
 	}
 	fmt.Printf("Registered Primary Commands        : %d\n", len(handlers.PrimaryCommands))
+	fmt.Printf("Storage Auto-Cap                   : webmedia <= %s, webchat <= %d msgs\n", db.FormatBytes(storagePolicy.MaxMediaBytes), storagePolicy.MaxMessages)
 	fmt.Println("SQLite Mode: Sequential WAL (session.db + webchat.db + botdata.db)")
 	fmt.Println("QR Pairing : Strict FIFO Sequential Queue (90s per buyer)")
 	fmt.Println("Commands you can type in this console:")
-	fmt.Println(" - 'add'       : Queue a new sequential QR pairing slot")
-	fmt.Println(" - 'list'      : Show connected bot numbers")
-	fmt.Println(" - 'remove ID' : Wipe and unlink an account")
-	fmt.Println(" - 'web on'    : Start the web server (Web UI + Arcade + API)")
-	fmt.Println(" - 'web off'   : Stop the web server")
-	fmt.Println(" - 'web'       : Show current web server status")
-	fmt.Println(" - 'ngrok on'  : Start the configured ngrok tunnel")
-	fmt.Println(" - 'ngrok off' : Stop the ngrok tunnel")
-	fmt.Println(" - 'ngrok'     : Show current ngrok status")
+	fmt.Println(" - 'add'           : Queue a new sequential QR pairing slot")
+	fmt.Println(" - 'list'          : Show connected bot numbers")
+	fmt.Println(" - 'remove ID'     : Wipe and unlink an account")
+	fmt.Println(" - 'web on'        : Start the web server (Web UI + Arcade + API)")
+	fmt.Println(" - 'web off'       : Stop the web server")
+	fmt.Println(" - 'web'           : Show current web server status")
+	fmt.Println(" - 'storage'       : Show disk usage breakdown")
+	fmt.Println(" - 'cleanup'       : Prune old cache/DB rows & compact SQLite")
+	fmt.Println(" - 'cleanup media' : Purge all cached db/webmedia files & vacuum")
+	fmt.Println(" - 'ngrok on'      : Start the configured ngrok tunnel")
+	fmt.Println(" - 'ngrok off'     : Stop the ngrok tunnel")
+	fmt.Println(" - 'ngrok'         : Show current ngrok status")
 	fmt.Println("==============================================================")
 
 	go func() {
@@ -557,6 +648,21 @@ func main() {
 				} else {
 					fmt.Println("  [WEB] Server is OFF")
 				}
+			case "storage":
+				printStorageSummary(dbPath)
+			case "cleanup":
+				res := runStorageCleanup(chatStore, botStore, sessionDB, storagePolicy, false)
+				fmt.Printf("  [STORAGE] Cleaned %d media files (%s), %d old msgs, %d media_protos, %d temp items (%s).\n",
+					res.FilesRemoved, db.FormatBytes(res.BytesFreed),
+					res.MessagesDeleted, res.MediaProtosCleared,
+					res.TempFilesRemoved, db.FormatBytes(res.TempBytesFreed))
+				printStorageSummary(dbPath)
+			case "cleanup media", "cleanup purge":
+				res := runStorageCleanup(chatStore, botStore, sessionDB, storagePolicy, true)
+				fmt.Printf("  [STORAGE] Purged %d webmedia files (%s), cleared %d media refs, %d temp items (%s).\n",
+					res.FilesRemoved, db.FormatBytes(res.BytesFreed),
+					res.MediaProtosCleared, res.TempFilesRemoved, db.FormatBytes(res.TempBytesFreed))
+				printStorageSummary(dbPath)
 			case "ngrok on":
 				startNgrok()
 			case "ngrok off":

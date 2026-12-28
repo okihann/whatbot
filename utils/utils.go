@@ -80,6 +80,11 @@ func GetTextFromMessage(msg *waE2E.Message) string {
 		return *core.TemplateButtonReplyMessage.SelectedDisplayText
 	case core.ButtonsResponseMessage != nil && core.ButtonsResponseMessage.SelectedButtonID != nil:
 		return *core.ButtonsResponseMessage.SelectedButtonID
+	case core.InteractiveResponseMessage != nil:
+		if id := ExtractButtonID(core); id != "" {
+			return id
+		}
+		return core.InteractiveResponseMessage.GetBody().GetText()
 	case core.TemplateMessage != nil && core.TemplateMessage.HydratedTemplate != nil && core.TemplateMessage.HydratedTemplate.HydratedContentText != nil:
 		return *core.TemplateMessage.HydratedTemplate.HydratedContentText
 	case core.ImageMessage != nil && core.ImageMessage.Caption != nil:

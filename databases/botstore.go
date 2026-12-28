@@ -327,6 +327,16 @@ func (s *BotStore) Close() error {
 	return err
 }
 
+// Checkpoint truncates the botdata WAL file back into the main database.
+func (s *BotStore) Checkpoint() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	CheckpointWAL(s.db)
+}
+
 // Status returns live SQLite pragmas for diagnostics.
 func (s *BotStore) Status() map[string]string {
 	if s == nil {

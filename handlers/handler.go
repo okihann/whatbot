@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bot/ai"
 	"bot/config"
 	db "bot/databases"
 	"bot/i18n"
@@ -206,6 +207,16 @@ func RegisterCommand(cmd types.Command) {
 	fmt.Printf("Registered command: %s\n", cmd.Name)
 }
 
+// IsCommandAvailable reports whether a command is currently enabled.
+// Commands with RequiresWeb=true are automatically disabled while the HTTP web
+// server is OFF and re-enabled as soon as it is turned ON.
+func IsCommandAvailable(cmd types.Command) bool {
+	if cmd.RequiresWeb && !ai.IsWebServerRunning() {
+		return false
+	}
+	return true
+}
+
 // ActivePrefixes returns the accepted command prefixes for this message context
 // (always supporting both "." and "/" by default, plus custom tenant/group/user prefixes).
 func ActivePrefixes(client *whatsmeow.Client, msg *events.Message, conf *config.Config) []string {
@@ -405,6 +416,10 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 
 	cmd, ok := Commands[commandName]
 	if !ok {
+		return
+	}
+	if !IsCommandAvailable(cmd) {
+		utils.SendReply(client, jid, i18n.TMsg(client, msg, "err.web_off"))
 		return
 	}
 	if sub, hasSub := builtinSubcommandAliases[commandName]; hasSub {

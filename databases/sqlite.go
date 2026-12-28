@@ -61,6 +61,53 @@ func OpenSequentialSQLite(dbPath string) (*sql.DB, error) {
 	return conn, nil
 }
 
+// CheckpointWAL truncates the SQLite WAL file back into the main database so
+// long-running bots do not accumulate multi-hundred-MB .db-wal files.
+func CheckpointWAL(conn *sql.DB) {
+	if conn == nil {
+		return
+	}
+	_, _ = conn.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+}
+
+// ReclaimSpace frees unused SQLite pages back to the OS. Databases in
+// INCREMENTAL auto_vacuum mode run a fast incremental_vacuum; legacy databases
+// with substantial wasted space (>= 4 MB or >= 25% free and >= 2 MB) are
+// migrated once to auto_vacuum=INCREMENTAL via VACUUM.
+func ReclaimSpace(conn *sql.DB) {
+	if conn == nil {
+		return
+	}
+	var autoVac, pageCount, freeCount, pageSize int64
+	_ = conn.QueryRow("PRAGMA auto_vacuum;").Scan(&autoVac)
+	_ = conn.QueryRow("PRAGMA page_count;").Scan(&pageCount)
+	_ = conn.QueryRow("PRAGMA freelist_count;").Scan(&freeCount)
+	_ = conn.QueryRow("PRAGMA page_size;").Scan(&pageSize)
+
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	freeBytes := freeCount * pageSize
+	totalBytes := pageCount * pageSize
+
+	if autoVac == 2 {
+		if freeCount > 0 {
+			_, _ = conn.Exec("PRAGMA incremental_vacuum;")
+		}
+		CheckpointWAL(conn)
+		return
+	}
+
+	// Upgrade legacy DBs to INCREMENTAL auto_vacuum when reclaiming meaningful space.
+	if freeBytes >= 4*1024*1024 || (totalBytes >= 2*1024*1024 && pageCount > 0 && freeCount*4 >= pageCount) {
+		_, _ = conn.Exec("PRAGMA auto_vacuum=INCREMENTAL;")
+		_, _ = conn.Exec("VACUUM;")
+		CheckpointWAL(conn)
+		return
+	}
+	CheckpointWAL(conn)
+}
+
 // CheckpointAndClose flushes the WAL into the main database file and closes it.
 func CheckpointAndClose(conn *sql.DB) error {
 	if conn == nil {

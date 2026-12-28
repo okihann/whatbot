@@ -79,6 +79,10 @@ func executeMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 				utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "menu.not_found", query, prefix))
 				return
 			}
+			if !handlers.IsCommandAvailable(cmd) {
+				utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "err.web_off"))
+				return
+			}
 			utils.SendReply(client, msg.Info.Chat, renderCommandDetailLang(lang, prefix, cmd))
 			return
 		}
@@ -198,6 +202,9 @@ func renderMainMenuLang(lang, botName, prefix, userName string, cats []string) s
 		allowed[c] = true
 	}
 	for _, cmd := range handlers.PrimaryCommands {
+		if !handlers.IsCommandAvailable(cmd) {
+			continue
+		}
 		if allowed[cmd.Category] {
 			catCounts[cmd.Category]++
 			totalCmds++
@@ -238,6 +245,9 @@ func renderCategoryMenuLang(lang, prefix, category string) string {
 	canon := i18n.NormalizeCategory(category)
 	var cmds []types.Command
 	for _, c := range handlers.PrimaryCommands {
+		if !handlers.IsCommandAvailable(c) {
+			continue
+		}
 		if c.Category == canon {
 			cmds = append(cmds, c)
 		}
@@ -276,6 +286,9 @@ func renderAllCommandsLang(lang, prefix string, cats []string) string {
 		}
 		var cmds []types.Command
 		for _, cmd := range handlers.PrimaryCommands {
+			if !handlers.IsCommandAvailable(cmd) {
+				continue
+			}
 			if cmd.Category == c {
 				cmds = append(cmds, cmd)
 			}
@@ -328,7 +341,7 @@ func matchCategory(cats []string, query string) (string, bool) {
 func menuCategories(includeOwner bool) []string {
 	seen := map[string]bool{}
 	for _, c := range handlers.PrimaryCommands {
-		if c.Category == "" {
+		if c.Category == "" || !handlers.IsCommandAvailable(c) {
 			continue
 		}
 		if (c.Category == i18n.CatOwner || c.OwnerOnly) && !includeOwner {
