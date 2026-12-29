@@ -7,9 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -533,12 +536,59 @@ func SendStatusBroadcast(ctx context.Context, client *whatsmeow.Client, msg *waE
 	return resp, nil
 }
 
-// EnsureWhatsAppStatusMP4 converts non-MP4 video files (e.g. .mov, .mkv, .webm)
-// into a WhatsApp-compatible H.264/AAC MP4 at dstPath. Returns true if converted.
+const (
+	DefaultStatusSplitSeconds = 60
+	MinStatusSplitSeconds     = 10
+	MaxStatusSplitSeconds     = 90
+	MaxStatusSplitParts       = 20
+)
+
+// ClampStatusSplitSeconds normalizes a requested video status chunk duration
+// (defaulting to 60s, clamped between 10s and 90s).
+func ClampStatusSplitSeconds(sec int) int {
+	if sec <= 0 {
+		return DefaultStatusSplitSeconds
+	}
+	if sec < MinStatusSplitSeconds {
+		return MinStatusSplitSeconds
+	}
+	if sec > MaxStatusSplitSeconds {
+		return MaxStatusSplitSeconds
+	}
+	return sec
+}
+
+// ProbeVideoCodec returns the lowercase codec name of the first video stream
+// (e.g. "h264", "hevc", "vp9") using ffprobe, or "" if unavailable.
+func ProbeVideoCodec(videoPath string) string {
+	ffprobePath, cleanup, err := GetFFprobePath()
+	if err != nil {
+		return ""
+	}
+	defer cleanup()
+	out, err := exec.Command(ffprobePath,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		videoPath,
+	).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(out)))
+}
+
+// EnsureWhatsAppStatusMP4 converts non-MP4 or non-H.264 video files (e.g. .mov,
+// .mkv, .webm, HEVC .mp4) into a WhatsApp-compatible H.264/AAC MP4 at dstPath.
+// Returns true if converted.
 func EnsureWhatsAppStatusMP4(srcPath, dstPath, mimeType string) bool {
 	lower := strings.ToLower(strings.TrimSpace(mimeType))
 	if lower == "video/mp4" {
-		return false
+		codec := ProbeVideoCodec(srcPath)
+		if codec == "" || codec == "h264" {
+			return false
+		}
 	}
 	ffmpegPath, cleanup, err := GetFFmpegPath()
 	if err != nil {
@@ -547,10 +597,103 @@ func EnsureWhatsAppStatusMP4(srcPath, dstPath, mimeType string) bool {
 	defer cleanup()
 	cmd := exec.Command(ffmpegPath,
 		"-y", "-i", srcPath,
+		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
 		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
 		"-c:a", "aac", "-b:a", "128k",
 		"-movflags", "+faststart",
 		dstPath,
 	)
 	return cmd.Run() == nil
+}
+
+// IsVideoDocument returns true when a WhatsApp DocumentMessage carries a video
+// MIME type or a common video file extension (handles application/octet-stream).
+func IsVideoDocument(mimeType, fileName string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "video/") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(fileName))) {
+	case ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp", ".ts", ".flv", ".mpeg", ".mpg", ".wmv":
+		return true
+	}
+	return false
+}
+
+// CompressVideoForWhatsApp re-encodes a video to 720p max H.264/AAC +faststart
+// MP4 (CRF 28) to shrink large video documents for WhatsApp chat uploads.
+func CompressVideoForWhatsApp(srcPath, dstPath string) bool {
+	ffmpegPath, cleanup, err := GetFFmpegPath()
+	if err != nil {
+		return false
+	}
+	defer cleanup()
+	cmd := exec.Command(ffmpegPath,
+		"-y", "-i", srcPath,
+		"-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "96k",
+		"-movflags", "+faststart",
+		dstPath,
+	)
+	return cmd.Run() == nil
+}
+
+// SplitVideoForStatus transcodes and splits a video file into keyframe-aligned
+// H.264/AAC +faststart MP4 chunks of segmentSeconds each inside outDir.
+func SplitVideoForStatus(srcPath, outDir string, segmentSeconds int) ([]string, error) {
+	seg := ClampStatusSplitSeconds(segmentSeconds)
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return nil, fmt.Errorf("create split directory: %w", err)
+	}
+	ffmpegPath, cleanup, err := GetFFmpegPath()
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg unavailable: %w", err)
+	}
+	defer cleanup()
+
+	pattern := filepath.Join(outDir, "part_%03d.mp4")
+	cmd := exec.Command(ffmpegPath,
+		"-y", "-i", srcPath,
+		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", seg),
+		"-sc_threshold", "0",
+		"-c:a", "aac", "-b:a", "128k",
+		"-f", "segment",
+		"-segment_time", strconv.Itoa(seg),
+		"-reset_timestamps", "1",
+		"-segment_format_options", "movflags=+faststart",
+		pattern,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[len(msg)-200:]
+		}
+		return nil, fmt.Errorf("ffmpeg split failed: %w (%s)", err, msg)
+	}
+
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		return nil, fmt.Errorf("read split output: %w", err)
+	}
+	var parts []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".mp4") {
+			continue
+		}
+		info, statErr := e.Info()
+		if statErr != nil || info.Size() == 0 {
+			continue
+		}
+		parts = append(parts, filepath.Join(outDir, e.Name()))
+	}
+	sort.Strings(parts)
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("ffmpeg produced no output chunks")
+	}
+	if len(parts) > MaxStatusSplitParts {
+		return nil, fmt.Errorf("video splits into %d parts (max %d); use a larger chunk duration (e.g. --split=90)", len(parts), MaxStatusSplitParts)
+	}
+	return parts, nil
 }

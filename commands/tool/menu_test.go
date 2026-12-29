@@ -1,8 +1,10 @@
 package tool
 
 import (
+	"bot/ai"
 	"bot/handlers"
 	"bot/i18n"
+	"bot/types"
 	"strings"
 	"testing"
 )
@@ -77,5 +79,46 @@ func TestHelpAndMenuRegistrationAndRendering(t *testing.T) {
 	idDetail := renderCommandDetailLang(i18n.LangID, ".", handlers.Commands["sa"])
 	if !strings.Contains(idDetail, "Info Perintah") || !strings.Contains(idDetail, "Unduhan & Media") || !strings.Contains(idDetail, "Stiker Bersuara") {
 		t.Errorf("unexpected ID command detail:\n%s", idDetail)
+	}
+}
+
+func TestMenuHidesRequiresWebCommandsWhenWebOff(t *testing.T) {
+	const testCmdName = "zz_web_only_menu_test"
+	origPort := ai.AppConfig.ServerPort
+	ai.AppConfig.ServerPort = "127.0.0.1:0"
+	defer func() {
+		_ = ai.StopWebServer()
+		ai.AppConfig.ServerPort = origPort
+		delete(handlers.Commands, testCmdName)
+		delete(handlers.PrimaryCommands, testCmdName)
+	}()
+
+	_ = ai.StopWebServer()
+	handlers.RegisterCommand(types.Command{
+		Name:        testCmdName,
+		Category:    i18n.CatTools,
+		Description: "Web-only test command",
+		RequiresWeb: true,
+	})
+
+	toolsOff := renderCategoryMenuLang(i18n.LangEN, ".", i18n.CatTools)
+	if strings.Contains(toolsOff, testCmdName) {
+		t.Fatalf("expected RequiresWeb command %q to be hidden when web is OFF:\n%s", testCmdName, toolsOff)
+	}
+	allOff := renderAllCommandsLang(i18n.LangEN, ".", menuCategories(false))
+	if strings.Contains(allOff, testCmdName) {
+		t.Fatalf("expected RequiresWeb command %q to be hidden from all-commands menu when web is OFF", testCmdName)
+	}
+
+	if err := ai.StartWebServer(); err != nil {
+		t.Fatalf("StartWebServer: %v", err)
+	}
+	toolsOn := renderCategoryMenuLang(i18n.LangEN, ".", i18n.CatTools)
+	if !strings.Contains(toolsOn, "`."+testCmdName+"`") {
+		t.Fatalf("expected RequiresWeb command %q to appear when web is ON:\n%s", testCmdName, toolsOn)
+	}
+	allOn := renderAllCommandsLang(i18n.LangEN, ".", menuCategories(false))
+	if !strings.Contains(allOn, "`."+testCmdName+"`") {
+		t.Fatalf("expected RequiresWeb command %q to appear in all-commands menu when web is ON", testCmdName)
 	}
 }

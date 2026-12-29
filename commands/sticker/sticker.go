@@ -308,8 +308,12 @@ func cmdToImage(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 func cmdToVideo(client *whatsmeow.Client, msg *events.Message, args []string) {
 	target := utils.ExtractQuotedOrOwnMessage(msg)
+	if target != nil && target.GetDocumentMessage() != nil {
+		cmdDocToVideo(client, msg, args)
+		return
+	}
 	if target == nil || target.GetStickerMessage() == nil {
-		utils.SendReply(client, msg.Info.Chat, "↩️ Reply to an animated sticker with `.tovideo` / `.togif`.")
+		utils.SendReply(client, msg.Info.Chat, "↩️ Reply to an animated sticker or video document with `.tovideo` / `.doc2vid`.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ func init() {
 		{Name: "web", Aliases: []string{"website", "webui"}, Category: "owner", OwnerOnly: true, Description: "Toggle the web server (WhatsApp Web UI, Arcade, and API) on or off. Usage: .web [on|off|toggle|status]", Usage: ".web [on|off|toggle|status]", Execute: cmdWebServer},
 		{Name: "storage", Aliases: []string{"disk", "cleanup"}, Category: "owner", OwnerOnly: true, Description: "Inspect disk usage or prune cached web media and old DB rows. Usage: .storage [status|clean|purge]", Usage: ".storage [status|clean|purge]", Execute: cmdStorage},
 		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|bizbot|viewonce|legacy|all]", Usage: ".testbtn [native|bizbot|viewonce|legacy|all]", Execute: cmdTestButtons},
+		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu (HTML/Table/A2UI). Usage: .testmenu [html|table|a2ui|all]", Usage: ".testmenu [html|table|a2ui|all]", Execute: cmdTestMenu},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)
@@ -858,5 +860,118 @@ func cmdTestButtons(client *whatsmeow.Client, msg *events.Message, args []string
 
 	if err := sendVariant(mode); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` button test: %v", mode, err))
+	}
+}
+
+func buildLiveRichMenuData(client *whatsmeow.Client, msg *events.Message) utils.RichMenuData {
+	conf, _ := config.LoadConfig()
+	prefix := "."
+	botName := "NopeBot"
+	if conf != nil {
+		if conf.Settings.Prefix != "" {
+			prefix = conf.Settings.Prefix
+		}
+		if conf.Settings.BotName != "" {
+			botName = conf.Settings.BotName
+		}
+	}
+	lang := i18n.ResolveLang(client, msg)
+
+	byCat := make(map[string][]utils.RichMenuCommand)
+	total := 0
+	for _, cmd := range handlers.PrimaryCommands {
+		if !handlers.IsCommandAvailable(cmd) {
+			continue
+		}
+		cat := i18n.NormalizeCategory(cmd.Category)
+		byCat[cat] = append(byCat[cat], utils.RichMenuCommand{
+			Name: cmd.Name,
+			Desc: i18n.CommandDescription(lang, cmd.Name, cmd.Description),
+		})
+		total++
+	}
+
+	cats := make([]utils.RichMenuCategory, 0, len(i18n.CanonicalCategoryList))
+	for _, meta := range i18n.CanonicalCategoryList {
+		cmds := byCat[meta.Key]
+		if len(cmds) == 0 {
+			continue
+		}
+		sort.Slice(cmds, func(i, j int) bool { return cmds[i].Name < cmds[j].Name })
+		title := meta.TitleEN
+		if strings.EqualFold(lang, i18n.LangID) && meta.TitleID != "" {
+			title = meta.TitleID
+		}
+		cats = append(cats, utils.RichMenuCategory{
+			Key:      meta.Key,
+			Title:    title,
+			Emoji:    meta.Emoji,
+			Commands: cmds,
+		})
+	}
+
+	webState := "Web OFF"
+	if ai.IsWebServerRunning() {
+		webState = "Web ON"
+	}
+
+	return utils.RichMenuData{
+		BotName:    botName,
+		Subtitle:   fmt.Sprintf("Prefix %s • %s", prefix, webState),
+		Prefix:     prefix,
+		Footer:     fmt.Sprintf("Use %smenu <category> for classic text menu", prefix),
+		TotalCmds:  total,
+		Categories: cats,
+	}
+}
+
+func cmdTestMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
+	mode := "html"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		mode = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	menu := buildLiveRichMenuData(client, msg)
+	if len(menu.Categories) == 0 {
+		utils.SendReply(client, msg.Info.Chat, "⚠️ No available commands to render.")
+		return
+	}
+
+	sendVariant := func(variant string) error {
+		switch variant {
+		case "html":
+			_, err := utils.SendRichHTMLMenu(client, msg.Info.Chat, menu)
+			return err
+		case "table":
+			_, err := utils.SendRichTableMenu(client, msg.Info.Chat, menu)
+			return err
+		case "a2ui":
+			_, err := utils.SendA2UIMenu(client, msg.Info.Chat, menu)
+			return err
+		default:
+			return fmt.Errorf("unknown mode %q", variant)
+		}
+	}
+
+	if mode == "all" {
+		var results []string
+		for _, v := range []string{"html", "table", "a2ui"} {
+			if err := sendVariant(v); err != nil {
+				results = append(results, fmt.Sprintf("• `%s`: ❌ %v", v, err))
+			} else {
+				results = append(results, fmt.Sprintf("• `%s`: ✅ sent", v))
+			}
+		}
+		utils.SendReply(client, msg.Info.Chat, "🧪 *Rich Menu Test Results*\n"+strings.Join(results, "\n")+"\n\nCheck which variant(s) render on Android, iOS, and Web.")
+		return
+	}
+
+	if mode != "html" && mode != "table" && mode != "a2ui" {
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.testmenu [html|table|a2ui|all]`")
+		return
+	}
+
+	if err := sendVariant(mode); err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` menu test: %v", mode, err))
 	}
 }

@@ -1,0 +1,494 @@
+package utils
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/proto/waAICommon"
+	"go.mau.fi/whatsmeow/proto/waAICommonDeprecated"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// DefaultMetaAIBotJID is Meta AI's official bot JID used in forwarded
+	// AIRichResponseMessage metadata.
+	DefaultMetaAIBotJID = "867051314767696@bot"
+
+	// MaxRichHTMLBytes is the client safety cap for FOAHtmlPrimitiveDemoDONOTUSE payloads.
+	MaxRichHTMLBytes = 64 * 1024
+
+	// A2UIBasicCatalogID is the v0.9 basic catalog URI used by WhatsApp's im_a2ui widget renderer.
+	A2UIBasicCatalogID = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
+)
+
+// RichMenuCommand represents a single command entry inside an experimental rich menu.
+type RichMenuCommand struct {
+	Name string `json:"n"`
+	Desc string `json:"d,omitempty"`
+}
+
+// RichMenuCategory groups commands under a category tab/section.
+type RichMenuCategory struct {
+	Key      string            `json:"k"`
+	Title    string            `json:"t"`
+	Emoji    string            `json:"e,omitempty"`
+	Commands []RichMenuCommand `json:"c"`
+}
+
+// RichMenuData holds the structured menu payload rendered into HTML, Table, or A2UI formats.
+type RichMenuData struct {
+	BotName    string
+	Subtitle   string
+	Prefix     string
+	Footer     string
+	TotalCmds  int
+	Categories []RichMenuCategory
+	BotJID     string
+}
+
+func randomUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func randomSecret32() []byte {
+	sec := make([]byte, 32)
+	_, _ = rand.Read(sec)
+	return sec
+}
+
+func buildRichMenuFallbackText(menu RichMenuData) string {
+	var b strings.Builder
+	name := strings.TrimSpace(menu.BotName)
+	if name == "" {
+		name = "NopeBot"
+	}
+	fmt.Fprintf(&b, "*%s* — %s\n", name, strings.TrimSpace(menu.Subtitle))
+	for _, cat := range menu.Categories {
+		fmt.Fprintf(&b, "• %s %s (%d)\n", cat.Emoji, cat.Title, len(cat.Commands))
+	}
+	if menu.Footer != "" {
+		b.WriteString("\n" + menu.Footer)
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > 3500 {
+		out = out[:3500] + "…"
+	}
+	return out
+}
+
+func wrapBotForwardedRichResponse(sections []map[string]any, fallbackText, botJID string) (*waE2E.Message, error) {
+	if strings.TrimSpace(botJID) == "" {
+		botJID = DefaultMetaAIBotJID
+	}
+	unifiedPayload := map[string]any{
+		"__typename":  "GenAIUnifiedResponse",
+		"response_id": randomUUIDv4(),
+		"sections":    sections,
+	}
+	rawJSON, err := json.Marshal(unifiedPayload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal unified rich response: %w", err)
+	}
+
+	var subs []*waAICommonDeprecated.AIRichResponseSubMessage
+	if strings.TrimSpace(fallbackText) != "" {
+		subs = append(subs, &waAICommonDeprecated.AIRichResponseSubMessage{
+			MessageType: waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT.Enum(),
+			MessageText: proto.String(fallbackText),
+		})
+	}
+
+	return &waE2E.Message{
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
+			DeviceListMetadataVersion: proto.Int32(2),
+			MessageSecret:             randomSecret32(),
+		},
+		BotForwardedMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				RichResponseMessage: &waE2E.AIRichResponseMessage{
+					MessageType: waAICommonDeprecated.AIRichResponseMessageType_AI_RICH_RESPONSE_TYPE_STANDARD.Enum(),
+					Submessages: subs,
+					UnifiedResponse: &waAICommon.AIRichResponseUnifiedResponse{
+						Data: rawJSON,
+					},
+					ContextInfo: &waE2E.ContextInfo{
+						ForwardingScore: proto.Uint32(1),
+						IsForwarded:     proto.Bool(true),
+						ForwardOrigin:   waE2E.ContextInfo_META_AI.Enum(),
+						ForwardedAiBotMessageInfo: &waAICommon.ForwardedAIBotMessageInfo{
+							BotJID: proto.String(botJID),
+						},
+						BotMessageSharingInfo: &waAICommon.BotMessageSharingInfo{
+							BotEntryPointOrigin: waAICommon.BotMetricsEntryPoint_FAVICON.Enum(),
+							ForwardScore:        proto.Uint32(1),
+						},
+					},
+				},
+			},
+		},
+	}, nil
+}
+
+// RenderRichMenuHTML builds a compact, self-contained dark tabbed & paginated HTML
+// menu card suitable for FOAHtmlPrimitiveDemoDONOTUSE (< 64 KiB).
+func RenderRichMenuHTML(menu RichMenuData) (string, error) {
+	if len(menu.Categories) == 0 {
+		return "", fmt.Errorf("rich menu requires at least one category")
+	}
+
+	botName := strings.TrimSpace(menu.BotName)
+	if botName == "" {
+		botName = "NopeBot"
+	}
+	prefix := menu.Prefix
+	if prefix == "" {
+		prefix = "."
+	}
+
+	type htmlPayload struct {
+		Name   string             `json:"name"`
+		Sub    string             `json:"sub"`
+		Prefix string             `json:"prefix"`
+		Total  int                `json:"total"`
+		Cats   []RichMenuCategory `json:"cats"`
+	}
+
+	// Keep descriptions concise so the full HTML stays well below 64 KiB even with 150+ commands.
+	compactCats := make([]RichMenuCategory, 0, len(menu.Categories))
+	for _, c := range menu.Categories {
+		cmds := make([]RichMenuCommand, 0, len(c.Commands))
+		for _, cmd := range c.Commands {
+			d := strings.TrimSpace(cmd.Desc)
+			if len(d) > 72 {
+				d = d[:69] + "..."
+			}
+			cmds = append(cmds, RichMenuCommand{Name: cmd.Name, Desc: d})
+		}
+		compactCats = append(compactCats, RichMenuCategory{
+			Key:      c.Key,
+			Title:    c.Title,
+			Emoji:    c.Emoji,
+			Commands: cmds,
+		})
+	}
+
+	dataJSON, err := json.Marshal(htmlPayload{
+		Name:   botName,
+		Sub:    strings.TrimSpace(menu.Subtitle),
+		Prefix: prefix,
+		Total:  menu.TotalCmds,
+		Cats:   compactCats,
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal html menu data: %w", err)
+	}
+	// Prevent closing the script tag if any description contains "</".
+	safeJSON := strings.ReplaceAll(string(dataJSON), "</", `<\/`)
+
+	htmlDoc := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;margin:0;padding:0}body{background:#121b22;color:#e9edef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:12px;font-size:13px}.hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.brand{font-weight:700;font-size:15px;color:#fff}.sub{font-size:11px;color:#8696a0;margin-top:2px}.badge{background:#00a88422;color:#00a884;border:1px solid #00a88455;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600}.tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tab{flex:0 0 auto;background:#1f2c34;color:#aebac1;border:1px solid #2a3942;border-radius:999px;padding:6px 11px;font-size:12px;cursor:pointer;white-space:nowrap}.tab.on{background:#00a884;color:#0b141a;border-color:#00a884;font-weight:700}.bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;color:#8696a0;font-size:11px}.pg{display:flex;align-items:center;gap:6px}.pbtn{background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}.pbtn:disabled{opacity:.35;cursor:default}.list{display:flex;flex-direction:column;gap:6px;min-height:210px}.row{background:#182229;border:1px solid #233138;border-radius:10px;padding:8px 10px}.cmd{color:#53bdeb;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:12.5px}.desc{color:#9aa8b1;font-size:11.5px;margin-top:2px;line-height:1.3}.ft{display:flex;gap:8px;margin-top:10px}.fbtn{flex:1;background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:10px;padding:8px;font-size:12px;font-weight:600;cursor:pointer}</style></head><body><div class="hd"><div><div class="brand" id="bn"></div><div class="sub" id="sb"></div></div><div class="badge" id="bd"></div></div><div class="tabs" id="tb"></div><div class="bar"><span id="ct"></span><div class="pg"><button class="pbtn" id="pr">‹</button><span id="pi"></span><button class="pbtn" id="nx">›</button></div></div><div class="list" id="ls"></div><div class="ft"><button class="fbtn" id="up">▲ Prev</button><button class="fbtn" id="dn">▼ Next</button></div><script>const D=` + safeJSON + `;const S=7;let ci=0,pg=0;const $=id=>document.getElementById(id);$('bn').textContent=D.name;$('sb').textContent=D.sub||('Prefix '+D.prefix);$('bd').textContent=D.total+' cmds';function R(){const tb=$('tb');tb.textContent='';D.cats.forEach((c,i)=>{const b=document.createElement('button');b.className='tab'+(i===ci?' on':'');b.textContent=(c.e?c.e+' ':'')+c.t;b.onclick=()=>{ci=i;pg=0;R()};tb.appendChild(b)});const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));if(pg>=tot)pg=tot-1;$('ct').textContent=cat.t+' ('+cat.c.length+')';$('pi').textContent=(pg+1)+' / '+tot;$('pr').disabled=$('up').disabled=pg<=0;$('nx').disabled=$('dn').disabled=pg>=tot-1;const ls=$('ls');ls.textContent='';cat.c.slice(pg*S,(pg+1)*S).forEach(x=>{const d=document.createElement('div');d.className='row';const c=document.createElement('div');c.className='cmd';c.textContent=D.prefix+x.n;const s=document.createElement('div');s.className='desc';s.textContent=x.d||'';d.appendChild(c);if(x.d)d.appendChild(s);ls.appendChild(d)})}const go=d=>{const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));const n=pg+d;if(n>=0&&n<tot){pg=n;R()}};$('pr').onclick=$('up').onclick=()=>go(-1);$('nx').onclick=$('dn').onclick=()=>go(1);R();</script></body></html>`
+
+	if len(htmlDoc) > MaxRichHTMLBytes {
+		return "", fmt.Errorf("rendered HTML menu (%d bytes) exceeds 64 KiB cap", len(htmlDoc))
+	}
+	return htmlDoc, nil
+}
+
+// BuildRichHTMLMenuMessage constructs an experimental Meta AI forwarded
+// AIRichResponseMessage embedding an interactive tabbed HTML menu using
+// FOAHtmlPrimitiveDemoDONOTUSE.
+func BuildRichHTMLMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
+	htmlDoc, err := RenderRichMenuHTML(menu)
+	if err != nil {
+		return nil, err
+	}
+	sections := []map[string]any{
+		{
+			"__typename": "GenAIUnifiedResponseSection",
+			"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename":      "FOAHtmlPrimitiveDemoDONOTUSE",
+					"trusted_sources": []string{},
+					"payload":         htmlDoc,
+				},
+			},
+		},
+	}
+	return wrapBotForwardedRichResponse(sections, buildRichMenuFallbackText(menu), menu.BotJID)
+}
+
+// BuildRichTableMenuMessage constructs a Meta AI forwarded AIRichResponseMessage
+// using standard markdown + table primitives (GenAIMarkdownTextUXPrimitive and
+// GenAITableUXPrimitive).
+func BuildRichTableMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
+	if len(menu.Categories) == 0 {
+		return nil, fmt.Errorf("rich menu requires at least one category")
+	}
+	botName := strings.TrimSpace(menu.BotName)
+	if botName == "" {
+		botName = "NopeBot"
+	}
+	prefix := menu.Prefix
+	if prefix == "" {
+		prefix = "."
+	}
+
+	rows := make([]map[string]any, 0, len(menu.Categories)+1)
+	rows = append(rows, map[string]any{
+		"is_header": true,
+		"cells":     []string{"Category", "Cmds", "Sample Commands"},
+	})
+	for _, cat := range menu.Categories {
+		samples := make([]string, 0, 3)
+		for i, c := range cat.Commands {
+			if i >= 3 {
+				break
+			}
+			samples = append(samples, prefix+c.Name)
+		}
+		rows = append(rows, map[string]any{
+			"is_header": false,
+			"cells": []string{
+				strings.TrimSpace(cat.Emoji + " " + cat.Title),
+				strconv.Itoa(len(cat.Commands)),
+				strings.Join(samples, ", "),
+			},
+		})
+	}
+
+	sections := []map[string]any{
+		{
+			"__typename": "GenAIUnifiedResponseSection",
+			"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename": "GenAIMarkdownTextUXPrimitive",
+					"text":       fmt.Sprintf("## %s Menu\n%s • Prefix `%s` • **%d** commands", botName, strings.TrimSpace(menu.Subtitle), prefix, menu.TotalCmds),
+				},
+			},
+		},
+		{
+			"__typename": "GenAIUnifiedResponseSection",
+			"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename": "GenATableUXPrimitive",
+					"rows":       rows,
+				},
+			},
+		},
+	}
+	if strings.TrimSpace(menu.Footer) != "" {
+		sections = append(sections, map[string]any{
+			"__typename": "GenAIUnifiedResponseSection",
+			"view_model": map[string]any{
+				"__typename": "GenAISingleLayoutViewModel",
+				"primitive": map[string]any{
+					"__typename": "GenAIMarkdownTextUXPrimitive",
+					"text":       menu.Footer,
+				},
+			},
+		})
+	}
+
+	return wrapBotForwardedRichResponse(sections, buildRichMenuFallbackText(menu), menu.BotJID)
+}
+
+// BuildA2UIMenuMessage constructs an experimental WhatsApp A2UI widget menu
+// (InteractiveMessage.BloksWidget with type="im_a2ui") plus NativeFlow buttons
+// and matching <biz> / <quality_control> AdditionalNodes.
+func BuildA2UIMenuMessage(menu RichMenuData) (*waE2E.Message, []waBinary.Node, error) {
+	if len(menu.Categories) == 0 {
+		return nil, nil, fmt.Errorf("a2ui menu requires at least one category")
+	}
+	botName := strings.TrimSpace(menu.BotName)
+	if botName == "" {
+		botName = "NopeBot"
+	}
+	prefix := menu.Prefix
+	if prefix == "" {
+		prefix = "."
+	}
+
+	widgetUUID := randomUUIDv4()
+	var components []map[string]any
+	rootChildren := []string{"title", "subtitle", "div_0"}
+
+	components = append(components,
+		map[string]any{"id": "title", "component": "Text", "text": botName + " Menu", "variant": "h1"},
+		map[string]any{"id": "subtitle", "component": "Text", "text": fmt.Sprintf("%s • %d commands • prefix %s", strings.TrimSpace(menu.Subtitle), menu.TotalCmds, prefix), "variant": "caption"},
+		map[string]any{"id": "div_0", "component": "Divider"},
+	)
+
+	for i, cat := range menu.Categories {
+		if i >= 6 {
+			break
+		}
+		headID := fmt.Sprintf("cat_h_%d", i)
+		descID := fmt.Sprintf("cat_d_%d", i)
+		colID := fmt.Sprintf("cat_col_%d", i)
+		cardID := fmt.Sprintf("cat_card_%d", i)
+
+		samples := make([]string, 0, 4)
+		for j, cmd := range cat.Commands {
+			if j >= 4 {
+				break
+			}
+			samples = append(samples, prefix+cmd.Name)
+		}
+
+		components = append(components,
+			map[string]any{"id": headID, "component": "Text", "text": fmt.Sprintf("%s %s (%d)", cat.Emoji, cat.Title, len(cat.Commands)), "variant": "h2"},
+			map[string]any{"id": descID, "component": "Text", "text": strings.Join(samples, " • "), "variant": "body"},
+			map[string]any{"id": colID, "component": "Column", "children": []string{headID, descID}},
+			map[string]any{"id": cardID, "component": "Card", "child": colID},
+		)
+		rootChildren = append(rootChildren, cardID)
+	}
+
+	rootComp := map[string]any{
+		"id":        "root",
+		"component": "Column",
+		"children":  rootChildren,
+	}
+	allComponents := append([]map[string]any{rootComp}, components...)
+
+	a2uiData, err := json.Marshal(map[string]any{
+		"version": "v0.9",
+		"createSurface": map[string]any{
+			"surfaceId":  "starcore-widget=" + widgetUUID,
+			"catalogId":  A2UIBasicCatalogID,
+			"components": allComponents,
+		},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal a2ui surface: %w", err)
+	}
+
+	qrAll, _ := json.Marshal(map[string]any{"display_text": "📜 All Commands", "id": prefix + "menu all"})
+	qrPing, _ := json.Marshal(map[string]any{"display_text": "🏓 Ping", "id": prefix + "ping"})
+
+	fallback := buildRichMenuFallbackText(menu)
+	footer := strings.TrimSpace(menu.Footer)
+	if footer == "" {
+		footer = "Experimental • A2UI BloksWidget"
+	}
+
+	msg := &waE2E.Message{
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			DeviceListMetadataVersion: proto.Int32(2),
+			MessageSecret:             randomSecret32(),
+		},
+		InteractiveMessage: &waE2E.InteractiveMessage{
+			Header: &waE2E.InteractiveMessage_Header{
+				HasMediaAttachment: proto.Bool(false),
+			},
+			Body: &waE2E.InteractiveMessage_Body{
+				Text: proto.String(""),
+			},
+			Footer: &waE2E.InteractiveMessage_Footer{
+				Text: proto.String(footer),
+			},
+			InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+				NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+						{Name: proto.String("quick_reply"), ButtonParamsJSON: proto.String(string(qrAll))},
+						{Name: proto.String("quick_reply"), ButtonParamsJSON: proto.String(string(qrPing))},
+					},
+					MessageParamsJSON: proto.String("{}"),
+					MessageVersion:    proto.Int32(1),
+				},
+			},
+			BloksWidget: &waE2E.InteractiveMessage_BloksWidget{
+				Uuid:     proto.String(widgetUUID),
+				Data:     proto.String(string(a2uiData)),
+				Type:     proto.String("im_a2ui"),
+				Fallback: proto.String(fallback),
+			},
+		},
+	}
+
+	var decisionBytes [16]byte
+	_, _ = rand.Read(decisionBytes[:])
+	nodes := []waBinary.Node{
+		{
+			Tag: "biz",
+			Attrs: waBinary.Attrs{
+				"actual_actors":   "2",
+				"host_storage":    "2",
+				"privacy_mode_ts": strconv.FormatInt(time.Now().Unix(), 10),
+			},
+			Content: []waBinary.Node{
+				{
+					Tag:   "interactive",
+					Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
+					Content: []waBinary.Node{
+						{
+							Tag:   "native_flow",
+							Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
+						},
+					},
+				},
+				{
+					Tag: "quality_control",
+					Attrs: waBinary.Attrs{
+						"decision_id": hex.EncodeToString(decisionBytes[:]),
+						"source_type": "third_party",
+					},
+					Content: []waBinary.Node{
+						{
+							Tag:   "decision_source",
+							Attrs: waBinary.Attrs{"value": "df"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	return msg, nodes, nil
+}
+
+// SendRichHTMLMenu sends the experimental HTML tabbed menu via BotForwardedMessage -> RichResponseMessage.
+func SendRichHTMLMenu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
+	msg, err := BuildRichHTMLMenuMessage(menu)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return client.SendMessage(context.Background(), jid, msg)
+}
+
+// SendRichTableMenu sends the experimental Meta AI Markdown+Table menu via BotForwardedMessage -> RichResponseMessage.
+func SendRichTableMenu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
+	msg, err := BuildRichTableMenuMessage(menu)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return client.SendMessage(context.Background(), jid, msg)
+}
+
+// SendA2UIMenu sends the experimental A2UI BloksWidget menu via InteractiveMessage + AdditionalNodes.
+func SendA2UIMenu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
+	msg, nodes, err := BuildA2UIMenuMessage(menu)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return client.SendMessage(context.Background(), jid, msg, whatsmeow.SendRequestExtra{
+		AdditionalNodes: &nodes,
+	})
+}
