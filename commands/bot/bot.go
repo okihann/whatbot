@@ -59,6 +59,7 @@ func init() {
 		{Name: "storage", Aliases: []string{"disk", "cleanup"}, Category: "owner", OwnerOnly: true, Description: "Inspect disk usage or prune cached web media and old DB rows. Usage: .storage [status|clean|purge]", Usage: ".storage [status|clean|purge]", Execute: cmdStorage},
 		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|bizbot|viewonce|legacy|all]", Usage: ".testbtn [native|bizbot|viewonce|legacy|all]", Execute: cmdTestButtons},
 		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu (HTML/Table/A2UI). Usage: .testmenu [html|table|a2ui|all]", Usage: ".testmenu [html|table|a2ui|all]", Execute: cmdTestMenu},
+		{Name: "ram", Aliases: []string{"freeram", "gc", "memclean"}, Category: "owner", OwnerOnly: true, Description: "Inspect RAM/RSS usage or run immediate memory cleanup. Usage: .ram [status|clean]", Usage: ".ram [status|clean]", Execute: cmdRAM},
 	}
 	for _, c := range cmds {
 		handlers.RegisterCommand(c)
@@ -974,4 +975,42 @@ func cmdTestMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 	if err := sendVariant(mode); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` menu test: %v", mode, err))
 	}
+}
+
+func cmdRAM(client *whatsmeow.Client, msg *events.Message, args []string) {
+	arg := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	rawText := strings.ToLower(strings.TrimSpace(utils.GetTextFromMessage(msg.Message)))
+	firstWord := ""
+	if fields := strings.Fields(rawText); len(fields) > 0 {
+		firstWord = strings.TrimLeft(fields[0], "./!")
+	}
+
+	doClean := arg == "clean" || arg == "free" || arg == "gc" || arg == "now" ||
+		(arg == "" && (firstWord == "freeram" || firstWord == "gc" || firstWord == "memclean"))
+
+	if doClean {
+		res := utils.RunRAMCleanup(true)
+		var b strings.Builder
+		b.WriteString("🧹 *RAM Cleanup Complete*\n")
+		if res.Before.RSSBytes > 0 || res.After.RSSBytes > 0 {
+			fmt.Fprintf(&b, "• OS RSS: `%.1f MB` → `%.1f MB`\n",
+				float64(res.Before.RSSBytes)/(1024*1024),
+				float64(res.After.RSSBytes)/(1024*1024))
+		}
+		fmt.Fprintf(&b, "• Heap In-Use: `%.1f MB` → `%.1f MB`\n",
+			float64(res.Before.HeapInuse)/(1024*1024),
+			float64(res.After.HeapInuse)/(1024*1024))
+		fmt.Fprintf(&b, "• Heap Alloc: `%.1f MB` → `%.1f MB`\n",
+			float64(res.Before.HeapAlloc)/(1024*1024),
+			float64(res.After.HeapAlloc)/(1024*1024))
+		if res.MsgMediaFreed > 0 {
+			fmt.Fprintf(&b, "• MsgCache Media Trimmed: `%.1f MB`\n", float64(res.MsgMediaFreed)/(1024*1024))
+		}
+		fmt.Fprintf(&b, "• Time: `%s`\n\n%s", res.DurationElapsed.Round(time.Millisecond), utils.FormatRAMSummary(res.After))
+		utils.SendReply(client, msg.Info.Chat, b.String())
+		return
+	}
+
+	snap := utils.ReadMemorySnapshot()
+	utils.SendReply(client, msg.Info.Chat, utils.FormatRAMSummary(snap)+"\n\n_Run `.ram clean` or `.freeram` to free memory immediately._")
 }

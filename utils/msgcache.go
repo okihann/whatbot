@@ -9,11 +9,11 @@ import (
 )
 
 const (
-	MaxCachedViewOnceBytes = 20 * 1024 * 1024  // 20 MB per view-once item
-	maxTotalMediaBytes     = 150 * 1024 * 1024 // 150 MB total pre-cached view-once budget
-	maxCacheEntries        = 5000
-	messageCacheTTL        = 24 * time.Hour
-	cacheCleanupInterval   = 10 * time.Minute
+	MaxCachedViewOnceBytes = 15 * 1024 * 1024 // 15 MB per view-once item
+	maxTotalMediaBytes     = 32 * 1024 * 1024 // 32 MB total pre-cached view-once budget
+	maxCacheEntries        = 1500
+	messageCacheTTL        = 6 * time.Hour
+	cacheCleanupInterval   = 5 * time.Minute
 )
 
 // CachedMessage stores an incoming message (and optionally pre-downloaded bytes
@@ -261,6 +261,38 @@ func (c *MessageCache) Prune(now time.Time) {
 			delete(c.autoGetDone, k)
 		}
 	}
+}
+
+// TrimMediaOlderThan drops pre-downloaded MediaData bytes from entries older
+// than maxAge (or all MediaData when maxAge <= 0) while preserving message
+// metadata for anti-delete / quoted lookups.
+func (c *MessageCache) TrimMediaOlderThan(maxAge time.Duration) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cutoff := time.Now().Add(-maxAge)
+	var freed int64
+	for _, e := range c.entries {
+		if len(e.MediaData) == 0 {
+			continue
+		}
+		if maxAge <= 0 || e.StoredAt.Before(cutoff) {
+			freed += int64(len(e.MediaData))
+			c.totalMediaBytes -= int64(len(e.MediaData))
+			e.MediaData = nil
+		}
+	}
+	if c.totalMediaBytes < 0 {
+		c.totalMediaBytes = 0
+	}
+	return freed
+}
+
+// Stats returns the current number of cached messages and pre-cached media bytes.
+func (c *MessageCache) Stats() (entries int, mediaBytes int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries), c.totalMediaBytes
 }
 
 func (c *MessageCache) evictOldestLocked() {

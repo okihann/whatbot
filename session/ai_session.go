@@ -226,3 +226,16 @@ func DeleteSession(userID, sessionID string) error {
 	filePath := getSessionFilePath(userID, sessionID)
 	return os.Remove(filePath)
 }
+
+// PruneSessionCache clears in-memory AI conversation caches (all sessions are
+// already persisted under db/conversations/ and reload transparently on demand).
+func PruneSessionCache() int {
+	aiMutex.Lock()
+	defer aiMutex.Unlock()
+	count := 0
+	for _, userSessions := range sessionCache {
+		count += len(userSessions)
+	}
+	sessionCache = make(map[string]map[string]*types.AISession)
+	return count
+}

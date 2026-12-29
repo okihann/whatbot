@@ -43,6 +43,24 @@ var (
 	lastCmdByChat        = make(map[string]time.Time)
 )
 
+// PrunePacingCache drops stale per-chat cooldown timestamps older than maxAge.
+func PrunePacingCache(maxAge time.Duration) int {
+	if maxAge <= 0 {
+		maxAge = 30 * time.Minute
+	}
+	cutoff := time.Now().Add(-maxAge)
+	pacingMu.Lock()
+	defer pacingMu.Unlock()
+	removed := 0
+	for k, ts := range lastCmdByChat {
+		if ts.Before(cutoff) {
+			delete(lastCmdByChat, k)
+			removed++
+		}
+	}
+	return removed
+}
+
 type ReactionFunc func(client *whatsmeow.Client, msg *events.Message) bool
 type InteractiveSessionFunc func(client *whatsmeow.Client, msg *events.Message) bool
 type MessageMiddlewareFunc func(client *whatsmeow.Client, msg *events.Message) bool

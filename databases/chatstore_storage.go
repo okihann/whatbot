@@ -100,6 +100,16 @@ func (cs *ChatStore) Checkpoint() {
 	})
 }
 
+// ShrinkMemory releases cached SQLite page memory for webchat.db.
+func (cs *ChatStore) ShrinkMemory() {
+	if cs == nil {
+		return
+	}
+	cs.runRaw(func(conn *sql.DB) {
+		ShrinkMemory(conn)
+	})
+}
+
 type mediaFileEntry struct {
 	fullPath string
 	relPath  string

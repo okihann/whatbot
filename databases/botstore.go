@@ -337,6 +337,16 @@ func (s *BotStore) Checkpoint() {
 	CheckpointWAL(s.db)
 }
 
+// ShrinkMemory releases cached SQLite page memory for botdata.db.
+func (s *BotStore) ShrinkMemory() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ShrinkMemory(s.db)
+}
+
 // Status returns live SQLite pragmas for diagnostics.
 func (s *BotStore) Status() map[string]string {
 	if s == nil {

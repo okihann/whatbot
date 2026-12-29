@@ -484,6 +484,29 @@ func (h *Hub) cacheGroupName(jid, name string) {
 	h.groupMu.Unlock()
 }
 
+// PruneMemoryCaches evicts expired entries from in-memory web hub caches.
+func (h *Hub) PruneMemoryCaches() {
+	if h == nil {
+		return
+	}
+	now := time.Now()
+	h.avatarMu.Lock()
+	for k, exp := range h.avatarMiss {
+		if now.After(exp) {
+			delete(h.avatarMiss, k)
+		}
+	}
+	h.avatarMu.Unlock()
+
+	h.groupMu.Lock()
+	for k, entry := range h.groupNames {
+		if now.After(entry.expires) {
+			delete(h.groupNames, k)
+		}
+	}
+	h.groupMu.Unlock()
+}
+
 func (h *Hub) resolveWebChatName(client *whatsmeow.Client, info waTypes.MessageInfo, canonicalChat waTypes.JID) string {
 	if info.IsGroup {
 		key := canonicalChat.String()

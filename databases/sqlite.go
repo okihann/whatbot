@@ -16,8 +16,8 @@ import (
 //     contention across goroutines.
 //   - WAL journal mode + synchronous=NORMAL turns writes into fast sequential
 //     appends instead of full rollback-journal fsyncs.
-//   - 64 MB RAM page cache, in-memory temp store, and 256 MB mmap speed up
-//     sequential scans and chat history queries.
+//   - 4 MB RAM page cache and disabled mmap keep idle RAM low across multiple
+//     SQLite databases while WAL keeps sequential queries fast.
 func OpenSequentialSQLite(dbPath string) (*sql.DB, error) {
 	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -26,7 +26,7 @@ func OpenSequentialSQLite(dbPath string) (*sql.DB, error) {
 	}
 
 	dsn := fmt.Sprintf(
-		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(1000)",
+		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=cache_size(-4000)&_pragma=temp_store(DEFAULT)&_pragma=mmap_size(0)&_pragma=wal_autocheckpoint(1000)",
 		dbPath,
 	)
 
@@ -46,9 +46,9 @@ func OpenSequentialSQLite(dbPath string) (*sql.DB, error) {
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 		"PRAGMA busy_timeout=10000;",
-		"PRAGMA cache_size=-64000;",
-		"PRAGMA temp_store=MEMORY;",
-		"PRAGMA mmap_size=268435456;",
+		"PRAGMA cache_size=-4000;",
+		"PRAGMA temp_store=DEFAULT;",
+		"PRAGMA mmap_size=0;",
 		"PRAGMA wal_autocheckpoint=1000;",
 	}
 	for _, p := range pragmas {
@@ -59,6 +59,14 @@ func OpenSequentialSQLite(dbPath string) (*sql.DB, error) {
 	}
 
 	return conn, nil
+}
+
+// ShrinkMemory asks SQLite to release as much cached page memory as possible.
+func ShrinkMemory(conn *sql.DB) {
+	if conn == nil {
+		return
+	}
+	_, _ = conn.Exec("PRAGMA shrink_memory;")
 }
 
 // CheckpointWAL truncates the SQLite WAL file back into the main database so

@@ -38,6 +38,7 @@ import (
 	"bot/handlers"
 	"bot/ngrok"
 	"bot/pairing"
+	"bot/session"
 	"bot/utils"
 	"bot/web"
 
@@ -480,6 +481,7 @@ func main() {
 	configureAndroidCompanion()
 
 	ai.LoadEnv()
+	memCfg := utils.ConfigureRuntimeMemory()
 	ngrokConfig = ngrok.LoadConfig(ai.AppConfig.ServerPort)
 
 	botStartTime = time.Now()
@@ -536,6 +538,20 @@ func main() {
 	webHub.SetWebActiveFunc(ai.IsWebServerRunning)
 	web.SetDefaultHub(webHub)
 
+	// Register RAM cleanup hooks for SQLite page caches and in-memory maps.
+	utils.RegisterMemoryCleanupHook(func(aggressive bool) {
+		db.ShrinkMemory(sessionDB)
+		chatStore.ShrinkMemory()
+		botStore.ShrinkMemory()
+		handlers.PrunePacingCache(30 * time.Minute)
+		if webHub != nil {
+			webHub.PruneMemoryCaches()
+		}
+		if aggressive {
+			session.PruneSessionCache()
+		}
+	})
+
 	// 4. Strict FIFO Sequential QR Pairing Queue (90s timeout per slot) for selling bots.
 	pairQueue = pairing.NewQueue(botStore, pairNewAndroidCompanion, pairing.DefaultPairingTimeout, func() {
 		if webHub != nil {
@@ -568,6 +584,7 @@ func main() {
 	market.StartMarketMonitor(stopBg, snapshotClients)
 	startTenantExpiryReaper(stopBg, accountMgr)
 	startStorageMaintenance(stopBg, chatStore, botStore, sessionDB, storagePolicy)
+	utils.StartAutoRAMCleanup(stopBg)
 
 	devices, err := dbContainer.GetAllDevices(context.Background())
 	if err != nil {
@@ -594,6 +611,11 @@ func main() {
 	}
 	fmt.Printf("Registered Primary Commands        : %d\n", len(handlers.PrimaryCommands))
 	fmt.Printf("Storage Auto-Cap                   : webmedia <= %s, webchat <= %d msgs\n", db.FormatBytes(storagePolicy.MaxMediaBytes), storagePolicy.MaxMessages)
+	if memCfg.AutoCleanupOff {
+		fmt.Printf("RAM Auto-Cleanup                   : OFF (limit=%d MB, GOGC=%d)\n", memCfg.MemoryLimitMB, memCfg.GOGC)
+	} else {
+		fmt.Printf("RAM Auto-Cleanup                   : every %s (limit=%d MB, GOGC=%d)\n", memCfg.CleanupEvery, memCfg.MemoryLimitMB, memCfg.GOGC)
+	}
 	fmt.Println("SQLite Mode: Sequential WAL (session.db + webchat.db + botdata.db)")
 	fmt.Println("QR Pairing : Strict FIFO Sequential Queue (90s per buyer)")
 	fmt.Println("Commands you can type in this console:")
@@ -606,6 +628,8 @@ func main() {
 	fmt.Println(" - 'storage'       : Show disk usage breakdown")
 	fmt.Println(" - 'cleanup'       : Prune old cache/DB rows & compact SQLite")
 	fmt.Println(" - 'cleanup media' : Purge all cached db/webmedia files & vacuum")
+	fmt.Println(" - 'ram'           : Show live RAM / RSS / Go heap usage")
+	fmt.Println(" - 'gc'            : Run immediate RAM cleanup and release OS memory")
 	fmt.Println(" - 'ngrok on'      : Start the configured ngrok tunnel")
 	fmt.Println(" - 'ngrok off'     : Stop the ngrok tunnel")
 	fmt.Println(" - 'ngrok'         : Show current ngrok status")
@@ -663,6 +687,23 @@ func main() {
 					res.FilesRemoved, db.FormatBytes(res.BytesFreed),
 					res.MediaProtosCleared, res.TempFilesRemoved, db.FormatBytes(res.TempBytesFreed))
 				printStorageSummary(dbPath)
+			case "ram", "mem":
+				snap := utils.ReadMemorySnapshot()
+				fmt.Printf("  [RAM] RSS=%.1f MB | HeapAlloc=%.1f MB | HeapInuse=%.1f MB | HeapIdle=%.1f MB (released %.1f MB) | Sys=%.1f MB | Goroutines=%d\n",
+					float64(snap.RSSBytes)/(1024*1024),
+					float64(snap.HeapAlloc)/(1024*1024),
+					float64(snap.HeapInuse)/(1024*1024),
+					float64(snap.HeapIdle)/(1024*1024),
+					float64(snap.HeapReleased)/(1024*1024),
+					float64(snap.Sys)/(1024*1024),
+					snap.Goroutines)
+			case "gc", "freeram", "ram clean":
+				res := utils.RunRAMCleanup(true)
+				fmt.Printf("  [RAM] Cleanup done in %s: RSS %.1f MB -> %.1f MB | HeapInuse %.1f MB -> %.1f MB | HeapAlloc %.1f MB -> %.1f MB\n",
+					res.DurationElapsed.Round(time.Millisecond),
+					float64(res.Before.RSSBytes)/(1024*1024), float64(res.After.RSSBytes)/(1024*1024),
+					float64(res.Before.HeapInuse)/(1024*1024), float64(res.After.HeapInuse)/(1024*1024),
+					float64(res.Before.HeapAlloc)/(1024*1024), float64(res.After.HeapAlloc)/(1024*1024))
 			case "ngrok on":
 				startNgrok()
 			case "ngrok off":

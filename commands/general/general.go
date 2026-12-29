@@ -144,15 +144,6 @@ func cmdAbout(client *whatsmeow.Client, msg *events.Message, args []string) {
 	))
 }
 
-func cmdPing(client *whatsmeow.Client, msg *events.Message, args []string) {
-	start := time.Now()
-	msgAge := time.Since(msg.Info.Timestamp).Round(time.Millisecond)
-	if msgAge < 0 {
-		msgAge = 0
-	}
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🏓 *Pong!*\n• Processing: `%s`\n• Delivery delta: `%s`\n• Uptime: `%s`", time.Since(start).Round(time.Microsecond), msgAge, time.Since(handlers.BotStartTime()).Round(time.Second)))
-}
-
 func cmdOwner(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	var owners []string

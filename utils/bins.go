@@ -40,6 +40,28 @@ func getExecCacheDir() (string, error) {
 	return absPath, nil
 }
 
+func currentExeStamp(dataLen int) string {
+	exePath, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(exePath)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d:%d", info.Size(), info.ModTime().UnixNano(), dataLen)
+}
+
+// ReleaseEmbeddedBinPages asks the OS (Linux) to drop resident file-backed
+// .rodata pages of embedded binaries (ffmpeg, ffprobe, yt-dlp, shazam-cli)
+// from RSS without affecting future execution.
+func ReleaseEmbeddedBinPages() {
+	releaseReadOnlyPages(ffmpegData)
+	releaseReadOnlyPages(ffprobeData)
+	releaseReadOnlyPages(ytDlpData)
+	releaseReadOnlyPages(shazamCliData)
+}
+
 // extractEmbeddedBin writes an embedded binary into bin_cache if it does not
 // exist yet or if its SHA-256 differs from the embedded payload (e.g. after a
 // bot upgrade). Writes atomically via temp file + rename to avoid ETXTBSY races.
@@ -65,12 +87,31 @@ func extractEmbeddedBin(name string, data []byte) (string, func(), error) {
 	}
 	binPath := filepath.Join(execDir, fileName)
 	hashPath := binPath + ".sha256"
+	stampPath := binPath + ".stamp"
+	exeStamp := currentExeStamp(len(data))
+
+	// Fast path: if bin_cache already has this exact binary from the same executable,
+	// avoid reading/hashing data so embedded .rodata pages are never faulted into RSS.
+	if exeStamp != "" {
+		if info, statErr := os.Stat(binPath); statErr == nil && info.Size() == int64(len(data)) {
+			if gotStamp, err := os.ReadFile(stampPath); err == nil && string(gotStamp) == exeStamp {
+				extractedBins[name] = binPath
+				return binPath, func() {}, nil
+			}
+		}
+	}
+
+	// Ensure embedded binary pages are evicted from RSS once hashing/writing finishes.
+	defer releaseReadOnlyPages(data)
 
 	sum := sha256.Sum256(data)
 	wantHash := hex.EncodeToString(sum[:])
 
 	if info, statErr := os.Stat(binPath); statErr == nil && info.Size() == int64(len(data)) {
 		if gotHash, err := os.ReadFile(hashPath); err == nil && string(gotHash) == wantHash {
+			if exeStamp != "" {
+				_ = os.WriteFile(stampPath, []byte(exeStamp), 0644)
+			}
 			extractedBins[name] = binPath
 			return binPath, func() {}, nil
 		}
@@ -101,6 +142,9 @@ func extractEmbeddedBin(name string, data []byte) (string, func(), error) {
 		return "", nil, fmt.Errorf("could not install %s: %w", name, err)
 	}
 	_ = os.WriteFile(hashPath, []byte(wantHash), 0644)
+	if exeStamp != "" {
+		_ = os.WriteFile(stampPath, []byte(exeStamp), 0644)
+	}
 	extractedBins[name] = binPath
 
 	return binPath, func() {}, nil
