@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -592,6 +593,38 @@ func SendImageData(ctx context.Context, client *whatsmeow.Client, chatJID waType
 // SendVideoData uploads raw MP4 bytes and sends a VideoMessage.
 func SendVideoData(ctx context.Context, client *whatsmeow.Client, chatJID waTypes.JID, data []byte, caption string, seconds uint32, jpegThumb []byte) (whatsmeow.SendResponse, error) {
 	uploaded, err := client.Upload(ctx, data, whatsmeow.MediaVideo)
+	if err != nil {
+		return whatsmeow.SendResponse{}, fmt.Errorf("upload video: %w", err)
+	}
+	vid := &waE2E.VideoMessage{
+		URL:           proto.String(uploaded.URL),
+		DirectPath:    proto.String(uploaded.DirectPath),
+		MediaKey:      uploaded.MediaKey,
+		Mimetype:      proto.String("video/mp4"),
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    proto.Uint64(uploaded.FileLength),
+		Caption:       proto.String(caption),
+	}
+	if seconds > 0 {
+		vid.Seconds = proto.Uint32(seconds)
+	}
+	if len(jpegThumb) > 0 {
+		vid.JPEGThumbnail = jpegThumb
+	}
+	return client.SendMessage(ctx, chatJID, &waE2E.Message{VideoMessage: vid})
+}
+
+// SendVideoFile streams an MP4 file directly from disk via client.UploadReader
+// and sends a VideoMessage without holding the full plaintext+ciphertext in RAM.
+func SendVideoFile(ctx context.Context, client *whatsmeow.Client, chatJID waTypes.JID, filePath, caption string, seconds uint32, jpegThumb []byte) (whatsmeow.SendResponse, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return whatsmeow.SendResponse{}, fmt.Errorf("open video: %w", err)
+	}
+	defer f.Close()
+
+	uploaded, err := client.UploadReader(ctx, f, nil, whatsmeow.MediaVideo)
 	if err != nil {
 		return whatsmeow.SendResponse{}, fmt.Errorf("upload video: %w", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"bot/config"
 	"github.com/joho/godotenv"
 )
 
@@ -89,16 +90,21 @@ func MaskKey(key string) string {
 }
 
 func LoadEnv() {
-	log.Println("🔍 [CONFIG] Loading environment configuration...")
+	log.Println("🔍 [CONFIG] Loading configuration (.env + config.json)...")
 
 	err := godotenv.Load()
 	if err != nil {
-		log.Printf("⚠️  [CONFIG] Could not find or read .env file: %v\n", err)
+		log.Printf("⚠️  [CONFIG] Could not find or read .env file: %v (using config.json / OS env)\n", err)
 	} else {
 		log.Println("✅ [CONFIG] Successfully loaded .env file.")
 	}
 
-	port := os.Getenv("SERVER_PORT")
+	jsonConf, _ := config.LoadConfig()
+
+	port := strings.TrimSpace(os.Getenv("SERVER_PORT"))
+	if port == "" && jsonConf != nil {
+		port = strings.TrimSpace(jsonConf.WebServer.Port)
+	}
 	if port == "" {
 		port = "8080"
 	}
@@ -106,14 +112,40 @@ func LoadEnv() {
 		port = ":" + port
 	}
 
+	webEnabled := false
+	if rawWeb := strings.TrimSpace(os.Getenv("WEB_ENABLED")); rawWeb != "" {
+		webEnabled = parseBool(rawWeb)
+	} else if jsonConf != nil {
+		webEnabled = jsonConf.WebServer.Enabled
+	}
+
+	jinaKeys := parseKeys(os.Getenv("JINA_API_KEYS"))
+	if len(jinaKeys) == 0 && jsonConf != nil {
+		for _, k := range jsonConf.APIs.JinaAPIKeys {
+			if !config.IsPlaceholderSecret(k) {
+				jinaKeys = append(jinaKeys, strings.TrimSpace(k))
+			}
+		}
+	}
+
+	tavilyKeys := parseKeys(os.Getenv("TAVILY_API_KEYS"))
+	if len(tavilyKeys) == 0 && jsonConf != nil {
+		for _, k := range jsonConf.APIs.TavilyAPIKeys {
+			if !config.IsPlaceholderSecret(k) {
+				tavilyKeys = append(tavilyKeys, strings.TrimSpace(k))
+			}
+		}
+	}
+
 	AppConfig = Config{
 		ServerSecret: os.Getenv("MY_SERVER_API_KEY"),
 		ServerPort:   port,
-		WebEnabled:   parseBool(os.Getenv("WEB_ENABLED")),
-		JinaKeys:     parseKeys(os.Getenv("JINA_API_KEYS")),
-		TavilyKeys:   parseKeys(os.Getenv("TAVILY_API_KEYS")),
+		WebEnabled:   webEnabled,
+		JinaKeys:     jinaKeys,
+		TavilyKeys:   tavilyKeys,
 	}
 
+	seenProviders := map[string]bool{}
 	// DYNAMIC PROVIDER LOADING
 	// Scans .env for anything ending in _BASE_URL and auto-registers it
 	for _, envStr := range os.Environ() {
@@ -131,6 +163,7 @@ func LoadEnv() {
 				}
 
 				if baseURL != "" && keysEnv != "" {
+					seenProviders[providerName] = true
 					AppConfig.Providers = append(AppConfig.Providers, ProviderConfig{
 						Name:    providerName,
 						BaseURL: baseURL,
@@ -138,6 +171,24 @@ func LoadEnv() {
 					})
 				}
 			}
+		}
+	}
+
+	// Fallback to config.json API keys if not already configured via .env
+	if jsonConf != nil {
+		if !seenProviders["groq"] && !config.IsPlaceholderSecret(jsonConf.APIs.GroqAPIKey) {
+			AppConfig.Providers = append(AppConfig.Providers, ProviderConfig{
+				Name:    "groq",
+				BaseURL: "https://api.groq.com/openai/v1",
+				APIKeys: parseKeys(jsonConf.APIs.GroqAPIKey),
+			})
+		}
+		if !seenProviders["openrouter"] && !config.IsPlaceholderSecret(jsonConf.APIs.OpenRouterAPIKey) {
+			AppConfig.Providers = append(AppConfig.Providers, ProviderConfig{
+				Name:    "openrouter",
+				BaseURL: "https://openrouter.ai/api/v1",
+				APIKeys: parseKeys(jsonConf.APIs.OpenRouterAPIKey),
+			})
 		}
 	}
 

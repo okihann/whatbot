@@ -57,8 +57,8 @@ func init() {
 		{Name: "msgstats", Aliases: []string{"stats"}, Category: "owner", OwnerOnly: true, Description: "Show bot message/command throughput and SQLite WAL stats.", Execute: cmdMsgStats},
 		{Name: "web", Aliases: []string{"website", "webui"}, Category: "owner", OwnerOnly: true, Description: "Toggle the web server (WhatsApp Web UI, Arcade, and API) on or off. Usage: .web [on|off|toggle|status]", Usage: ".web [on|off|toggle|status]", Execute: cmdWebServer},
 		{Name: "storage", Aliases: []string{"disk", "cleanup"}, Category: "owner", OwnerOnly: true, Description: "Inspect disk usage or prune cached web media and old DB rows. Usage: .storage [status|clean|purge]", Usage: ".storage [status|clean|purge]", Execute: cmdStorage},
-		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|bizbot|viewonce|legacy|all]", Usage: ".testbtn [native|bizbot|viewonce|legacy|all]", Execute: cmdTestButtons},
-		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu (HTML/Table/A2UI). Usage: .testmenu [html|table|a2ui|all]", Usage: ".testmenu [html|table|a2ui|all]", Execute: cmdTestMenu},
+		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Usage: ".testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Execute: cmdTestButtons},
+		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu with rich-fix (HTML/HTML2/Table/A2UI). Usage: .testmenu [html|html2|table|a2ui|all]", Usage: ".testmenu [html|html2|table|a2ui|all]", Execute: cmdTestMenu},
 		{Name: "ram", Aliases: []string{"freeram", "gc", "memclean"}, Category: "owner", OwnerOnly: true, Description: "Inspect RAM/RSS usage or run immediate memory cleanup. Usage: .ram [status|clean]", Usage: ".ram [status|clean]", Execute: cmdRAM},
 	}
 	for _, c := range cmds {
@@ -784,83 +784,109 @@ func cmdTestButtons(client *whatsmeow.Client, msg *events.Message, args []string
 		mode = "native"
 	}
 
+	// Avoid mixing bare text-only cta_copy in 1:1 chats because consumer Android
+	// silently drops text-only cta_copy InteractiveMessages from non-enterprise senders.
 	nativeButtons := []utils.InteractiveButton{
 		{Name: "quick_reply", DisplayText: "🏓 Ping", ID: ".ping"},
-		{Name: "quick_reply", DisplayText: "💾 Storage", ID: ".storage"},
-		{Name: "cta_copy", DisplayText: "📋 Copy Code", ID: "copy_test", CopyCode: "NOPEBOT-TEST"},
+		{Name: "quick_reply", DisplayText: "🧠 RAM", ID: ".ram"},
 		{Name: "cta_url", DisplayText: "🌐 Open GitHub", URL: "https://github.com/okihann/whatbot"},
 	}
 	legacyButtons := []utils.QuickReply{
 		{ID: ".ping", Text: "🏓 Ping"},
+		{ID: ".ram", Text: "🧠 RAM"},
 		{ID: ".storage", Text: "💾 Storage"},
 	}
 
-	sendVariant := func(variant string) error {
+	sendVariant := func(variant string) (string, error) {
 		switch variant {
 		case "native":
-			_, err := utils.SendInteractiveButtons(
+			resp, err := utils.SendInteractiveButtons(
 				client, msg.Info.Chat,
 				"🧪 Interactive Button Test (native)",
-				"Tap a button below to test NativeFlow rendering (<biz><interactive>).",
+				"Tap a button below to test NativeFlow rendering (quick_reply + cta_url, mixed v=9).",
 				"Experimental • whatsmeow AdditionalNodes",
 				nativeButtons,
 				utils.InteractiveOptions{},
 			)
-			return err
+			return resp.ID, err
+		case "viewonce", "vo":
+			resp, err := utils.SendInteractiveButtons(
+				client, msg.Info.Chat,
+				"🧪 Interactive Button Test (viewonce)",
+				"Tap a button below to test ViewOnce-wrapped NativeFlow rendering (MessageVersion=3).",
+				"Experimental • ViewOnce wrapper",
+				nativeButtons,
+				utils.InteractiveOptions{WrapViewOnce: true, MessageVersion: 3},
+			)
+			return resp.ID, err
+		case "v2", "buttons":
+			resp, err := utils.SendButtonsV2(
+				client, msg.Info.Chat,
+				"🧪 ButtonV2 Test",
+				"Location Header + NativeFlow mixed v=9",
+				"Tap a button below to test ButtonV2 rendering.",
+				"Experimental • ButtonV2",
+				legacyButtons,
+			)
+			return resp.ID, err
+		case "offer", "copy":
+			resp, err := utils.SendOfferCopyButton(
+				client, msg.Info.Chat,
+				"🧪 Copy-Code Offer Card",
+				"Tap below to test limited_time_offer copy-code rendering on Android/iOS.",
+				"Experimental • limited_time_offer",
+				"NopeBot Test Code",
+				"NOPEBOT-TEST",
+				"https://github.com/okihann/whatbot",
+			)
+			return resp.ID, err
 		case "bizbot":
-			_, err := utils.SendInteractiveButtons(
+			resp, err := utils.SendInteractiveButtons(
 				client, msg.Info.Chat,
 				"🧪 Interactive Button Test (bizbot)",
-				"Tap a button below to test NativeFlow rendering (<biz> + <bot biz_bot=\"1\"/>).",
+				"Tap a button below to test NativeFlow + <bot biz_bot=\"1\"/>.",
 				"Experimental • biz_bot workaround",
 				nativeButtons,
 				utils.InteractiveOptions{IncludeBizBotNode: true},
 			)
-			return err
-		case "viewonce", "vo":
-			_, err := utils.SendInteractiveButtons(
-				client, msg.Info.Chat,
-				"🧪 Interactive Button Test (viewonce)",
-				"Tap a button below to test ViewOnce-wrapped NativeFlow rendering.",
-				"Experimental • ViewOnce wrapper",
-				nativeButtons,
-				utils.InteractiveOptions{IncludeBizBotNode: true, WrapViewOnce: true},
-			)
-			return err
+			return resp.ID, err
 		case "legacy":
-			_, err := utils.SendButtons(
+			resp, err := utils.SendButtons(
 				client, msg.Info.Chat,
 				"🧪 Legacy ButtonsMessage Test",
 				"Tap a button below to test legacy ButtonsMessage rendering.",
 				"Legacy ButtonsMessage",
 				legacyButtons,
 			)
-			return err
+			return resp.ID, err
 		default:
-			return fmt.Errorf("unknown mode %q", variant)
+			return "", fmt.Errorf("unknown mode %q", variant)
 		}
 	}
 
 	if mode == "all" {
 		var results []string
-		for _, v := range []string{"native", "bizbot", "viewonce", "legacy"} {
-			if err := sendVariant(v); err != nil {
+		for _, v := range []string{"native", "viewonce", "v2", "offer", "bizbot", "legacy"} {
+			if id, err := sendVariant(v); err != nil {
 				results = append(results, fmt.Sprintf("• `%s`: ❌ %v", v, err))
 			} else {
-				results = append(results, fmt.Sprintf("• `%s`: ✅ sent", v))
+				results = append(results, fmt.Sprintf("• `%s`: ✅ sent (`%s`)", v, id))
 			}
 		}
 		utils.SendReply(client, msg.Info.Chat, "🧪 *Button Test Results*\n"+strings.Join(results, "\n")+"\n\nCheck which variant(s) render on Android, iOS, and Web.")
 		return
 	}
 
-	if mode != "native" && mode != "bizbot" && mode != "viewonce" && mode != "vo" && mode != "legacy" {
-		utils.SendReply(client, msg.Info.Chat, "Usage: `.testbtn [native|bizbot|viewonce|legacy|all]`")
+	valid := map[string]bool{"native": true, "viewonce": true, "vo": true, "v2": true, "buttons": true, "offer": true, "copy": true, "bizbot": true, "legacy": true}
+	if !valid[mode] {
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.testbtn [native|viewonce|v2|offer|bizbot|legacy|all]`")
 		return
 	}
 
-	if err := sendVariant(mode); err != nil {
+	if id, err := sendVariant(mode); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` button test: %v", mode, err))
+	} else {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Sent `%s` button test (`%s`). If no card appeared above, try `.testbtn all`.", mode, id))
 	}
 }
 
@@ -938,42 +964,47 @@ func cmdTestMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 		return
 	}
 
-	sendVariant := func(variant string) error {
+	sendVariant := func(variant string) (string, error) {
 		switch variant {
 		case "html":
-			_, err := utils.SendRichHTMLMenu(client, msg.Info.Chat, menu)
-			return err
+			resp, err := utils.SendRichHTMLMenu(client, msg.Info.Chat, menu)
+			return resp.ID, err
+		case "html2", "genai":
+			resp, err := utils.SendRichHTML2Menu(client, msg.Info.Chat, menu)
+			return resp.ID, err
 		case "table":
-			_, err := utils.SendRichTableMenu(client, msg.Info.Chat, menu)
-			return err
+			resp, err := utils.SendRichTableMenu(client, msg.Info.Chat, menu)
+			return resp.ID, err
 		case "a2ui":
-			_, err := utils.SendA2UIMenu(client, msg.Info.Chat, menu)
-			return err
+			resp, err := utils.SendA2UIMenu(client, msg.Info.Chat, menu)
+			return resp.ID, err
 		default:
-			return fmt.Errorf("unknown mode %q", variant)
+			return "", fmt.Errorf("unknown mode %q", variant)
 		}
 	}
 
 	if mode == "all" {
 		var results []string
-		for _, v := range []string{"html", "table", "a2ui"} {
-			if err := sendVariant(v); err != nil {
+		for _, v := range []string{"html", "html2", "table", "a2ui"} {
+			if id, err := sendVariant(v); err != nil {
 				results = append(results, fmt.Sprintf("• `%s`: ❌ %v", v, err))
 			} else {
-				results = append(results, fmt.Sprintf("• `%s`: ✅ sent", v))
+				results = append(results, fmt.Sprintf("• `%s`: ✅ sent + rich-fix (`%s`)", v, id))
 			}
 		}
 		utils.SendReply(client, msg.Info.Chat, "🧪 *Rich Menu Test Results*\n"+strings.Join(results, "\n")+"\n\nCheck which variant(s) render on Android, iOS, and Web.")
 		return
 	}
 
-	if mode != "html" && mode != "table" && mode != "a2ui" {
-		utils.SendReply(client, msg.Info.Chat, "Usage: `.testmenu [html|table|a2ui|all]`")
+	if mode != "html" && mode != "html2" && mode != "genai" && mode != "table" && mode != "a2ui" {
+		utils.SendReply(client, msg.Info.Chat, "Usage: `.testmenu [html|html2|table|a2ui|all]`")
 		return
 	}
 
-	if err := sendVariant(mode); err != nil {
+	if id, err := sendVariant(mode); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` menu test: %v", mode, err))
+	} else {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Sent `%s` rich menu + rich-fix (`%s`). Try `.testmenu all` to compare all formats.", mode, id))
 	}
 }
 

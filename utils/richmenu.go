@@ -14,6 +14,7 @@ import (
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waAICommon"
 	"go.mau.fi/whatsmeow/proto/waAICommonDeprecated"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -24,12 +25,24 @@ const (
 	// AIRichResponseMessage metadata.
 	DefaultMetaAIBotJID = "867051314767696@bot"
 
-	// MaxRichHTMLBytes is the client safety cap for FOAHtmlPrimitiveDemoDONOTUSE payloads.
+	// MaxRichHTMLBytes is the client safety cap for HTML rich response payloads.
 	MaxRichHTMLBytes = 64 * 1024
 
 	// A2UIBasicCatalogID is the v0.9 basic catalog URI used by WhatsApp's im_a2ui widget renderer.
 	A2UIBasicCatalogID = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
+
+	// HTMLPrimitiveFOA is the FOA demo HTML primitive typename.
+	HTMLPrimitiveFOA = "FOAHtmlPrimitiveDemoDONOTUSE"
+
+	// HTMLPrimitiveGenAI is the alternate GenAI HTML primitive typename used by richbot/wabot.
+	HTMLPrimitiveGenAI = "GenAIaeacdsnwHtmlPrimitive"
 )
+
+// defaultRichBotCapabilities mirrors the capability list declared by richbot/wabot-aq
+// for richResponseMessage rendering across WhatsApp clients.
+var defaultRichBotCapabilities = []waAICommon.BotCapabilityMetadata_BotCapabilityType{
+	34, 58, 29, 1, 67, 60, 55, 8,
+}
 
 // RichMenuCommand represents a single command entry inside an experimental rich menu.
 type RichMenuCommand struct {
@@ -94,9 +107,10 @@ func wrapBotForwardedRichResponse(sections []map[string]any, fallbackText, botJI
 	if strings.TrimSpace(botJID) == "" {
 		botJID = DefaultMetaAIBotJID
 	}
+	responseID := randomUUIDv4()
 	unifiedPayload := map[string]any{
 		"__typename":  "GenAIUnifiedResponse",
-		"response_id": randomUUIDv4(),
+		"response_id": responseID,
 		"sections":    sections,
 	}
 	rawJSON, err := json.Marshal(unifiedPayload)
@@ -112,11 +126,20 @@ func wrapBotForwardedRichResponse(sections []map[string]any, fallbackText, botJI
 		})
 	}
 
+	caps := make([]waAICommon.BotCapabilityMetadata_BotCapabilityType, len(defaultRichBotCapabilities))
+	copy(caps, defaultRichBotCapabilities)
+
 	return &waE2E.Message{
 		MessageContextInfo: &waE2E.MessageContextInfo{
 			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
 			DeviceListMetadataVersion: proto.Int32(2),
 			MessageSecret:             randomSecret32(),
+			BotMetadata: &waAICommon.BotMetadata{
+				BotResponseID: proto.String(responseID),
+				CapabilityMetadata: &waAICommon.BotCapabilityMetadata{
+					Capabilities: caps,
+				},
+			},
 		},
 		BotForwardedMessage: &waE2E.FutureProofMessage{
 			Message: &waE2E.Message{
@@ -142,6 +165,29 @@ func wrapBotForwardedRichResponse(sections []map[string]any, fallbackText, botJI
 			},
 		},
 	}, nil
+}
+
+// BuildRichEditHydrationMessage builds the follow-up BotForwardedMessage
+// ProtocolMessage(MESSAGE_EDIT) ("rich-fix" / bypassDownload) packet that
+// forces Android/iOS WhatsApp clients to hydrate and render a freshly sent
+// RichResponseMessage instead of showing an unsupported-version placeholder.
+func BuildRichEditHydrationMessage(chatJID, targetMsgID string, originalMsg *waE2E.Message) *waE2E.Message {
+	return &waE2E.Message{
+		BotForwardedMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Key: &waCommon.MessageKey{
+						RemoteJID: proto.String(chatJID),
+						FromMe:    proto.Bool(true),
+						ID:        proto.String(targetMsgID),
+					},
+					Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+					TimestampMS:   proto.Int64(time.Now().UnixMilli()),
+					EditedMessage: originalMsg,
+				},
+			},
+		},
+	}
 }
 
 // RenderRichMenuHTML builds a compact, self-contained dark tabbed & paginated HTML
@@ -208,10 +254,13 @@ func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 	return htmlDoc, nil
 }
 
-// BuildRichHTMLMenuMessage constructs an experimental Meta AI forwarded
-// AIRichResponseMessage embedding an interactive tabbed HTML menu using
-// FOAHtmlPrimitiveDemoDONOTUSE.
-func BuildRichHTMLMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
+// BuildRichHTMLMenuMessageWithPrimitive constructs a Meta AI forwarded
+// AIRichResponseMessage embedding an interactive tabbed HTML menu using the
+// specified HTML primitive typename (HTMLPrimitiveFOA or HTMLPrimitiveGenAI).
+func BuildRichHTMLMenuMessageWithPrimitive(menu RichMenuData, primitiveName string) (*waE2E.Message, error) {
+	if strings.TrimSpace(primitiveName) == "" {
+		primitiveName = HTMLPrimitiveFOA
+	}
 	htmlDoc, err := RenderRichMenuHTML(menu)
 	if err != nil {
 		return nil, err
@@ -222,7 +271,7 @@ func BuildRichHTMLMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
 			"view_model": map[string]any{
 				"__typename": "GenAISingleLayoutViewModel",
 				"primitive": map[string]any{
-					"__typename":      "FOAHtmlPrimitiveDemoDONOTUSE",
+					"__typename":      primitiveName,
 					"trusted_sources": []string{},
 					"payload":         htmlDoc,
 				},
@@ -230,6 +279,13 @@ func BuildRichHTMLMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
 		},
 	}
 	return wrapBotForwardedRichResponse(sections, buildRichMenuFallbackText(menu), menu.BotJID)
+}
+
+// BuildRichHTMLMenuMessage constructs an experimental Meta AI forwarded
+// AIRichResponseMessage embedding an interactive tabbed HTML menu using
+// FOAHtmlPrimitiveDemoDONOTUSE.
+func BuildRichHTMLMenuMessage(menu RichMenuData) (*waE2E.Message, error) {
+	return BuildRichHTMLMenuMessageWithPrimitive(menu, HTMLPrimitiveFOA)
 }
 
 // BuildRichTableMenuMessage constructs a Meta AI forwarded AIRichResponseMessage
@@ -464,22 +520,48 @@ func BuildA2UIMenuMessage(menu RichMenuData) (*waE2E.Message, []waBinary.Node, e
 	return msg, nodes, nil
 }
 
-// SendRichHTMLMenu sends the experimental HTML tabbed menu via BotForwardedMessage -> RichResponseMessage.
+func sendBotForwardedRichWithFix(client *whatsmeow.Client, jid waTypes.JID, msg *waE2E.Message) (whatsmeow.SendResponse, error) {
+	ctx := context.Background()
+	resp, err := client.SendMessage(ctx, jid, msg)
+	if err != nil {
+		return resp, err
+	}
+	// Follow-up MESSAGE_EDIT hydration ("rich-fix" / bypassDownload) so Android &
+	// iOS WhatsApp clients render the unified rich response instead of showing
+	// "your version of WhatsApp doesn't support it".
+	editMsg := BuildRichEditHydrationMessage(jid.ToNonAD().String(), resp.ID, msg)
+	_, _ = client.SendMessage(ctx, jid, editMsg)
+	return resp, nil
+}
+
+// SendRichHTMLMenu sends the experimental HTML tabbed menu (FOAHtmlPrimitiveDemoDONOTUSE)
+// via BotForwardedMessage -> RichResponseMessage + MESSAGE_EDIT rich-fix hydration.
 func SendRichHTMLMenu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
-	msg, err := BuildRichHTMLMenuMessage(menu)
+	msg, err := BuildRichHTMLMenuMessageWithPrimitive(menu, HTMLPrimitiveFOA)
 	if err != nil {
 		return whatsmeow.SendResponse{}, err
 	}
-	return client.SendMessage(context.Background(), jid, msg)
+	return sendBotForwardedRichWithFix(client, jid, msg)
 }
 
-// SendRichTableMenu sends the experimental Meta AI Markdown+Table menu via BotForwardedMessage -> RichResponseMessage.
+// SendRichHTML2Menu sends the experimental HTML tabbed menu (GenAIaeacdsnwHtmlPrimitive)
+// via BotForwardedMessage -> RichResponseMessage + MESSAGE_EDIT rich-fix hydration.
+func SendRichHTML2Menu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
+	msg, err := BuildRichHTMLMenuMessageWithPrimitive(menu, HTMLPrimitiveGenAI)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return sendBotForwardedRichWithFix(client, jid, msg)
+}
+
+// SendRichTableMenu sends the experimental Meta AI Markdown+Table menu via
+// BotForwardedMessage -> RichResponseMessage + MESSAGE_EDIT rich-fix hydration.
 func SendRichTableMenu(client *whatsmeow.Client, jid waTypes.JID, menu RichMenuData) (whatsmeow.SendResponse, error) {
 	msg, err := BuildRichTableMenuMessage(menu)
 	if err != nil {
 		return whatsmeow.SendResponse{}, err
 	}
-	return client.SendMessage(context.Background(), jid, msg)
+	return sendBotForwardedRichWithFix(client, jid, msg)
 }
 
 // SendA2UIMenu sends the experimental A2UI BloksWidget menu via InteractiveMessage + AdditionalNodes.

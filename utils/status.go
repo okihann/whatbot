@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"bot/config"
 	"go.mau.fi/libsignal/groups"
 	"go.mau.fi/libsignal/protocol"
 	"go.mau.fi/whatsmeow"
@@ -579,6 +580,68 @@ func ProbeVideoCodec(videoPath string) string {
 	return strings.ToLower(strings.TrimSpace(string(out)))
 }
 
+// ProbeAudioCodec returns the lowercase codec name of the first audio stream
+// (e.g. "aac", "opus", "mp3") using ffprobe, or "" if unavailable.
+func ProbeAudioCodec(videoPath string) string {
+	ffprobePath, cleanup, err := GetFFprobePath()
+	if err != nil {
+		return ""
+	}
+	defer cleanup()
+	out, err := exec.Command(ffprobePath,
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		videoPath,
+	).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(out)))
+}
+
+func activeVideoProfile() (preset string, maxHeight int, threads int, targetMaxMB int) {
+	preset = "ultrafast"
+	maxHeight = 480
+	threads = 1
+	targetMaxMB = 15
+	if conf, err := config.LoadConfig(); err == nil && conf != nil {
+		if p := strings.TrimSpace(conf.Video.Preset); p != "" {
+			preset = p
+		}
+		if conf.Video.MaxHeight >= 240 && conf.Video.MaxHeight <= 1080 {
+			maxHeight = conf.Video.MaxHeight
+		}
+		if conf.Video.Threads >= 1 && conf.Video.Threads <= 16 {
+			threads = conf.Video.Threads
+		}
+		if conf.Video.TargetMaxMB >= 5 && conf.Video.TargetMaxMB <= 60 {
+			targetMaxMB = conf.Video.TargetMaxMB
+		}
+	}
+	return preset, maxHeight, threads, targetMaxMB
+}
+
+// TargetVideoBitrateKbps computes a safe video bitrate (kbps) to keep an MP4 of
+// durationSec within targetMaxMB (accounting for container overhead & audio).
+func TargetVideoBitrateKbps(targetMaxMB int, durationSec uint32, audioKbps int) int {
+	if targetMaxMB <= 0 || durationSec == 0 {
+		return 0
+	}
+	// Reserve 12% headroom for MP4 muxing overhead + rate-control spikes.
+	usableKbits := float64(targetMaxMB) * 1024.0 * 8.0 * 0.88
+	totalKbps := int(usableKbits / float64(durationSec))
+	vidKbps := totalKbps - audioKbps
+	if vidKbps < 150 {
+		vidKbps = 150
+	}
+	if vidKbps > 1400 {
+		vidKbps = 1400
+	}
+	return vidKbps
+}
+
 // EnsureWhatsAppStatusMP4 converts non-MP4 or non-H.264 video files (e.g. .mov,
 // .mkv, .webm, HEVC .mp4) into a WhatsApp-compatible H.264/AAC MP4 at dstPath.
 // Returns true if converted.
@@ -595,15 +658,20 @@ func EnsureWhatsAppStatusMP4(srcPath, dstPath, mimeType string) bool {
 		return false
 	}
 	defer cleanup()
-	cmd := exec.Command(ffmpegPath,
-		"-y", "-i", srcPath,
+
+	preset, _, threads, _ := activeVideoProfile()
+	audioArgs := []string{"-c:a", "aac", "-b:a", "96k"}
+	if ProbeAudioCodec(srcPath) == "aac" {
+		audioArgs = []string{"-c:a", "copy"}
+	}
+	args := []string{
+		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
 		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-		"-c:a", "aac", "-b:a", "128k",
-		"-movflags", "+faststart",
-		dstPath,
-	)
-	return cmd.Run() == nil
+		"-c:v", "libx264", "-preset", preset, "-tune", "fastdecode", "-pix_fmt", "yuv420p",
+	}
+	args = append(args, audioArgs...)
+	args = append(args, "-movflags", "+faststart", dstPath)
+	return exec.Command(ffmpegPath, args...).Run() == nil
 }
 
 // IsVideoDocument returns true when a WhatsApp DocumentMessage carries a video
@@ -619,23 +687,59 @@ func IsVideoDocument(mimeType, fileName string) bool {
 	return false
 }
 
-// CompressVideoForWhatsApp re-encodes a video to 720p max H.264/AAC +faststart
-// MP4 (CRF 28) to shrink large video documents for WhatsApp chat uploads.
-func CompressVideoForWhatsApp(srcPath, dstPath string) bool {
+// CompressVideoFast re-encodes a video quickly on low-vCPU hosts (default:
+// ultrafast, 1 thread, 480p, 24fps) with a duration-based bitrate cap so it
+// fits within targetMaxMB for WhatsApp's /mms/video CDN.
+func CompressVideoFast(srcPath, dstPath string, targetMaxMB int, durationSec uint32, hd bool) bool {
 	ffmpegPath, cleanup, err := GetFFmpegPath()
 	if err != nil {
 		return false
 	}
 	defer cleanup()
-	cmd := exec.Command(ffmpegPath,
-		"-y", "-i", srcPath,
-		"-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
-		"-c:a", "aac", "-b:a", "96k",
-		"-movflags", "+faststart",
-		dstPath,
-	)
-	return cmd.Run() == nil
+
+	preset, maxH, threads, cfgTargetMB := activeVideoProfile()
+	if targetMaxMB <= 0 {
+		targetMaxMB = cfgTargetMB
+	}
+	if hd && maxH < 720 {
+		maxH = 720
+	}
+
+	audioKbps := 64
+	if targetMaxMB >= 25 {
+		audioKbps = 96
+	}
+	scaleFilter := fmt.Sprintf("scale=-2:'min(%d,ih)',scale=trunc(iw/2)*2:trunc(ih/2)*2", maxH)
+
+	args := []string{
+		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
+		"-vf", scaleFilter,
+		"-r", "24",
+		"-c:v", "libx264", "-preset", preset, "-tune", "fastdecode", "-pix_fmt", "yuv420p",
+	}
+	if vidKbps := TargetVideoBitrateKbps(targetMaxMB, durationSec, audioKbps); vidKbps > 0 {
+		args = append(args,
+			"-b:v", fmt.Sprintf("%dk", vidKbps),
+			"-maxrate", fmt.Sprintf("%dk", vidKbps+100),
+			"-bufsize", fmt.Sprintf("%dk", vidKbps*2),
+		)
+	} else {
+		args = append(args, "-crf", "30")
+	}
+
+	if ProbeAudioCodec(srcPath) == "aac" && targetMaxMB >= 25 {
+		args = append(args, "-c:a", "copy")
+	} else {
+		args = append(args, "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", audioKbps), "-ac", "2")
+	}
+	args = append(args, "-movflags", "+faststart", dstPath)
+	return exec.Command(ffmpegPath, args...).Run() == nil
+}
+
+// CompressVideoForWhatsApp compresses a video using the fast low-CPU profile.
+func CompressVideoForWhatsApp(srcPath, dstPath string) bool {
+	_, secs := ExtractVideoMeta(srcPath)
+	return CompressVideoFast(srcPath, dstPath, 0, secs, false)
 }
 
 // SplitVideoForStatus transcodes and splits a video file into keyframe-aligned
@@ -651,14 +755,15 @@ func SplitVideoForStatus(srcPath, outDir string, segmentSeconds int) ([]string, 
 	}
 	defer cleanup()
 
+	preset, _, threads, _ := activeVideoProfile()
 	pattern := filepath.Join(outDir, "part_%03d.mp4")
 	cmd := exec.Command(ffmpegPath,
-		"-y", "-i", srcPath,
+		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
 		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+		"-c:v", "libx264", "-preset", preset, "-tune", "fastdecode", "-pix_fmt", "yuv420p",
 		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", seg),
 		"-sc_threshold", "0",
-		"-c:a", "aac", "-b:a", "128k",
+		"-c:a", "aac", "-b:a", "96k",
 		"-f", "segment",
 		"-segment_time", strconv.Itoa(seg),
 		"-reset_timestamps", "1",

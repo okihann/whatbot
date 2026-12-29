@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bot/config"
 	"database/sql"
 	"fmt"
 	"io/fs"
@@ -38,10 +39,30 @@ type StoragePolicy struct {
 //   - WEB_CHAT_MAX_MESSAGES (default 20000)
 //   - WEB_CHAT_RETENTION_DAYS (default 30)
 func DefaultStoragePolicyFromEnv() StoragePolicy {
-	maxMB := envIntPositive("WEB_MEDIA_MAX_MB", DefaultWebMediaMaxMB)
-	mediaTTLDays := envIntPositive("WEB_MEDIA_TTL_DAYS", DefaultWebMediaTTLDays)
-	maxMsgs := envIntPositive("WEB_CHAT_MAX_MESSAGES", DefaultWebChatMaxMessages)
-	retDays := envIntPositive("WEB_CHAT_RETENTION_DAYS", DefaultWebChatRetentionDays)
+	baseMaxMB := DefaultWebMediaMaxMB
+	baseMediaTTL := DefaultWebMediaTTLDays
+	baseMaxMsgs := DefaultWebChatMaxMessages
+	baseRetDays := DefaultWebChatRetentionDays
+
+	if conf, err := config.LoadConfig(); err == nil && conf != nil {
+		if conf.Storage.MaxMediaMB > 0 {
+			baseMaxMB = conf.Storage.MaxMediaMB
+		}
+		if conf.Storage.MediaTTLDays > 0 {
+			baseMediaTTL = conf.Storage.MediaTTLDays
+		}
+		if conf.Storage.MaxMessages > 0 {
+			baseMaxMsgs = conf.Storage.MaxMessages
+		}
+		if conf.Storage.RetentionDays > 0 {
+			baseRetDays = conf.Storage.RetentionDays
+		}
+	}
+
+	maxMB := envIntPositive("WEB_MEDIA_MAX_MB", baseMaxMB)
+	mediaTTLDays := envIntPositive("WEB_MEDIA_TTL_DAYS", baseMediaTTL)
+	maxMsgs := envIntPositive("WEB_CHAT_MAX_MESSAGES", baseMaxMsgs)
+	retDays := envIntPositive("WEB_CHAT_RETENTION_DAYS", baseRetDays)
 
 	return StoragePolicy{
 		MaxMediaBytes:    int64(maxMB) * 1024 * 1024,

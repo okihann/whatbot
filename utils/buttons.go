@@ -43,6 +43,10 @@ type InteractiveOptions struct {
 	IncludeBizBotNode bool
 	// WrapViewOnce wraps InteractiveMessage inside ViewOnceMessage (legacy workaround).
 	WrapViewOnce bool
+	// MessageParamsJSON overrides NativeFlowMessage.MessageParamsJSON (defaults to "{}").
+	MessageParamsJSON string
+	// MessageVersion overrides NativeFlowMessage.MessageVersion (defaults to 1).
+	MessageVersion int32
 }
 
 // SendButtons sends a legacy ButtonsMessage.
@@ -79,6 +83,83 @@ func SendButtons(client *whatsmeow.Client, jid waTypes.JID, title, body, footer 
 	return client.SendMessage(context.Background(), jid, msg)
 }
 
+// BuildButtonsV2Message builds the modern ButtonsMessage + Location header +
+// <biz><interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive></biz>
+// envelope used by Baileys ButtonV2 builders.
+func BuildButtonsV2Message(title, subtitle, body, footer string, buttons []QuickReply) (*waE2E.Message, []waBinary.Node, error) {
+	if len(buttons) == 0 {
+		return nil, nil, fmt.Errorf("no buttons provided")
+	}
+	if len(buttons) > 3 {
+		buttons = buttons[:3]
+	}
+
+	btns := make([]*waE2E.ButtonsMessage_Button, 0, len(buttons))
+	for _, b := range buttons {
+		btns = append(btns, &waE2E.ButtonsMessage_Button{
+			ButtonID:   proto.String(b.ID),
+			ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String(b.Text)},
+			Type:       waE2E.ButtonsMessage_Button_RESPONSE.Enum(),
+		})
+	}
+
+	msg := &waE2E.Message{
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			DeviceListMetadata:        &waE2E.DeviceListMetadata{},
+			DeviceListMetadataVersion: proto.Int32(2),
+			MessageSecret:             randomSecret32(),
+		},
+		ViewOnceMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				ButtonsMessage: &waE2E.ButtonsMessage{
+					HeaderType: waE2E.ButtonsMessage_LOCATION.Enum(),
+					Header: &waE2E.ButtonsMessage_LocationMessage{
+						LocationMessage: &waE2E.LocationMessage{
+							DegreesLatitude:  proto.Float64(0),
+							DegreesLongitude: proto.Float64(0),
+							Name:             proto.String(title),
+							Address:          proto.String(subtitle),
+						},
+					},
+					ContentText: proto.String(body),
+					FooterText:  proto.String(footer),
+					Buttons:     btns,
+				},
+			},
+		},
+	}
+
+	nodes := []waBinary.Node{
+		{
+			Tag: "biz",
+			Content: []waBinary.Node{
+				{
+					Tag:   "interactive",
+					Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
+					Content: []waBinary.Node{
+						{
+							Tag:   "native_flow",
+							Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
+						},
+					},
+				},
+			},
+		},
+	}
+	return msg, nodes, nil
+}
+
+// SendButtonsV2 sends a ButtonV2-style ButtonsMessage with mixed native_flow biz node.
+func SendButtonsV2(client *whatsmeow.Client, jid waTypes.JID, title, subtitle, body, footer string, buttons []QuickReply) (whatsmeow.SendResponse, error) {
+	msg, nodes, err := BuildButtonsV2Message(title, subtitle, body, footer, buttons)
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return client.SendMessage(context.Background(), jid, msg, whatsmeow.SendRequestExtra{
+		AdditionalNodes: &nodes,
+	})
+}
+
 // BuildInteractiveMessage constructs a NativeFlow InteractiveMessage protobuf
 // and its matching AdditionalNodes (<biz><interactive .../></biz>) for whatsmeow.
 func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveButton, opts InteractiveOptions) (*waE2E.Message, []waBinary.Node, error) {
@@ -87,16 +168,10 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 	}
 
 	nfButtons := make([]*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton, 0, len(buttons))
-	flowName := ""
 	for _, b := range buttons {
 		name := strings.TrimSpace(b.Name)
 		if name == "" {
 			name = "quick_reply"
-		}
-		if flowName == "" {
-			flowName = name
-		} else if flowName != name {
-			flowName = "mixed"
 		}
 
 		paramsJSON := strings.TrimSpace(b.RawParamsJSON)
@@ -137,8 +212,14 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 			ButtonParamsJSON: proto.String(paramsJSON),
 		})
 	}
-	if flowName == "" {
-		flowName = "mixed"
+
+	msgParams := strings.TrimSpace(opts.MessageParamsJSON)
+	if msgParams == "" {
+		msgParams = "{}"
+	}
+	msgVersion := opts.MessageVersion
+	if msgVersion <= 0 {
+		msgVersion = 1
 	}
 
 	interactive := &waE2E.InteractiveMessage{
@@ -148,8 +229,8 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
 			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
 				Buttons:           nfButtons,
-				MessageParamsJSON: proto.String(""),
-				MessageVersion:    proto.Int32(1),
+				MessageParamsJSON: proto.String(msgParams),
+				MessageVersion:    proto.Int32(msgVersion),
 			},
 		},
 	}
@@ -165,27 +246,31 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 		}
 	}
 
+	ctxInfo := &waE2E.MessageContextInfo{
+		DeviceListMetadata:        &waE2E.DeviceListMetadata{},
+		DeviceListMetadataVersion: proto.Int32(2),
+		MessageSecret:             randomSecret32(),
+	}
+
 	var msg *waE2E.Message
 	if opts.WrapViewOnce {
 		msg = &waE2E.Message{
+			MessageContextInfo: ctxInfo,
 			ViewOnceMessage: &waE2E.FutureProofMessage{
 				Message: &waE2E.Message{
-					MessageContextInfo: &waE2E.MessageContextInfo{
-						DeviceListMetadataVersion: proto.Int32(2),
-					},
 					InteractiveMessage: interactive,
 				},
 			},
 		}
 	} else {
 		msg = &waE2E.Message{
-			MessageContextInfo: &waE2E.MessageContextInfo{
-				DeviceListMetadataVersion: proto.Int32(2),
-			},
+			MessageContextInfo: ctxInfo,
 			InteractiveMessage: interactive,
 		}
 	}
 
+	// WhatsApp expects name="mixed" and v="9" for general native_flow button
+	// cards across personal and business accounts.
 	nodes := []waBinary.Node{
 		{
 			Tag: "biz",
@@ -201,7 +286,7 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 							Tag: "native_flow",
 							Attrs: waBinary.Attrs{
 								"v":    "9",
-								"name": flowName,
+								"name": "mixed",
 							},
 						},
 					},
@@ -219,6 +304,26 @@ func BuildInteractiveMessage(title, body, footer string, buttons []InteractiveBu
 	}
 
 	return msg, nodes, nil
+}
+
+// SendOfferCopyButton sends a limited_time_offer copy-code interactive card,
+// which renders on consumer Android/iOS where bare text-only cta_copy is dropped.
+func SendOfferCopyButton(client *whatsmeow.Client, jid waTypes.JID, title, body, footer, offerText, copyCode, offerURL string) (whatsmeow.SendResponse, error) {
+	params, err := json.Marshal(map[string]any{
+		"limited_time_offer": map[string]any{
+			"text":      offerText,
+			"copy_code": copyCode,
+			"url":       offerURL,
+		},
+	})
+	if err != nil {
+		return whatsmeow.SendResponse{}, err
+	}
+	return SendInteractiveButtons(client, jid, title, body, footer, []InteractiveButton{
+		{Name: "cta_url", DisplayText: "🌐 Open Link", URL: offerURL},
+	}, InteractiveOptions{
+		MessageParamsJSON: string(params),
+	})
 }
 
 // SendInteractiveButtons sends an experimental NativeFlow InteractiveMessage

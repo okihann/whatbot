@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bot/config"
 	"fmt"
 	"os"
 	"runtime"
@@ -75,13 +76,27 @@ func RegisterMemoryCleanupHook(fn func(aggressive bool)) {
 }
 
 // ConfigureRuntimeMemory tunes Go's GC target (GOGC) and soft memory limit
-// (GOMEMLIMIT) for low-RAM bot operation unless explicitly overridden by
-// standard Go env vars.
+// (GOMEMLIMIT) for low-RAM bot operation using config.json defaults and
+// optional env var overrides.
 func ConfigureRuntimeMemory() RuntimeMemoryConfig {
 	cfg := RuntimeMemoryConfig{
 		GOGC:          DefaultGOGC,
 		MemoryLimitMB: DefaultRAMLimitMB,
 		CleanupEvery:  DefaultRAMCleanupInterval,
+	}
+	if jsonConf, err := config.LoadConfig(); err == nil && jsonConf != nil {
+		if jsonConf.Memory.GOGC >= 10 && jsonConf.Memory.GOGC <= 500 {
+			cfg.GOGC = jsonConf.Memory.GOGC
+		}
+		if jsonConf.Memory.RAMLimitMB >= 32 {
+			cfg.MemoryLimitMB = int64(jsonConf.Memory.RAMLimitMB)
+		}
+		if jsonConf.Memory.CleanupIntervalMin > 0 {
+			cfg.CleanupEvery = time.Duration(jsonConf.Memory.CleanupIntervalMin) * time.Minute
+		} else if jsonConf.Memory.CleanupIntervalMin == 0 {
+			cfg.AutoCleanupOff = true
+			cfg.CleanupEvery = 0
+		}
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("GOGC")); raw != "" {

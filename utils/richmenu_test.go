@@ -117,3 +117,30 @@ func TestBuildA2UIMenuMessage(t *testing.T) {
 		t.Fatalf("expected <biz> AdditionalNode, got %+v", nodes)
 	}
 }
+
+func TestRichFixHydrationAndGenAIPrimitive(t *testing.T) {
+	msg, err := BuildRichHTMLMenuMessageWithPrimitive(sampleRichMenuData(), HTMLPrimitiveGenAI)
+	if err != nil {
+		t.Fatalf("BuildRichHTMLMenuMessageWithPrimitive: %v", err)
+	}
+	bm := msg.GetMessageContextInfo().GetBotMetadata()
+	if bm == nil || bm.GetBotResponseID() == "" || len(bm.GetCapabilityMetadata().GetCapabilities()) == 0 {
+		t.Fatalf("expected BotMetadata with BotResponseID and Capabilities, got %+v", bm)
+	}
+	data := string(msg.GetBotForwardedMessage().GetMessage().GetRichResponseMessage().GetUnifiedResponse().GetData())
+	if !strings.Contains(data, HTMLPrimitiveGenAI) {
+		t.Fatalf("expected %s in unified data", HTMLPrimitiveGenAI)
+	}
+
+	edit := BuildRichEditHydrationMessage("628123@s.whatsapp.net", "MSG123", msg)
+	pm := edit.GetBotForwardedMessage().GetMessage().GetProtocolMessage()
+	if pm == nil || pm.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT {
+		t.Fatalf("expected MESSAGE_EDIT ProtocolMessage inside BotForwardedMessage")
+	}
+	if pm.GetKey().GetID() != "MSG123" || !pm.GetKey().GetFromMe() {
+		t.Fatalf("unexpected edit key: %+v", pm.GetKey())
+	}
+	if pm.GetEditedMessage() != msg {
+		t.Fatalf("expected EditedMessage to reference original message")
+	}
+}
