@@ -22,7 +22,7 @@ const (
 
 // DefaultPairingTimeout is how long a single buyer holds the front of the QR
 // queue before the worker automatically advances to the next queued buyer.
-const DefaultPairingTimeout = 90 * time.Second
+const DefaultPairingTimeout = 150 * time.Second
 
 // Ticket represents one sequential QR pairing slot in the FIFO queue.
 type Ticket struct {

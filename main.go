@@ -34,6 +34,7 @@ import (
 	_ "bot/commands/sticker"
 	_ "bot/commands/tool"
 	_ "bot/commands/tools"
+	"bot/config"
 	db "bot/databases"
 	"bot/handlers"
 	"bot/ngrok"
@@ -169,42 +170,121 @@ func snapshotClients() []*whatsmeow.Client {
 	return out
 }
 
-// configureAndroidCompanion presents the client as a linked Android companion
-// device (removing WebInfo) so WhatsApp delivers view-once media instead of
-// blocking it with <unavailable type="view_once">. Existing sessions paired
-// under Web/iPad must be re-paired once via QR for WhatsApp to update their
-// registered platform type.
-func configureAndroidCompanion() {
-	if store.DeviceProps != nil {
+var (
+	companionProfileMu    sync.Mutex
+	companionSnapshotOnce sync.Once
+	origBaseClientPayload *waWa6.ClientPayload
+	origDeviceProps       *waCompanionReg.DeviceProps
+	nextPairModeOverride  string
+	errPairStream516      = fmt.Errorf("whatsapp rejected pairing with stream:error 516")
+)
+
+func snapshotDefaultWhatsmeowPayloads() {
+	companionSnapshotOnce.Do(func() {
+		if store.BaseClientPayload != nil {
+			origBaseClientPayload = proto.Clone(store.BaseClientPayload).(*waWa6.ClientPayload)
+		}
+		if store.DeviceProps != nil {
+			origDeviceProps = proto.Clone(store.DeviceProps).(*waCompanionReg.DeviceProps)
+		}
+	})
+}
+
+func buildSlimHistorySyncConfig(base *waCompanionReg.DeviceProps_HistorySyncConfig) *waCompanionReg.DeviceProps_HistorySyncConfig {
+	var cfg *waCompanionReg.DeviceProps_HistorySyncConfig
+	if base != nil {
+		cfg = proto.Clone(base).(*waCompanionReg.DeviceProps_HistorySyncConfig)
+	} else {
+		cfg = &waCompanionReg.DeviceProps_HistorySyncConfig{}
+	}
+	// Keep all modern whatsmeow Support* capability flags intact while capping
+	// initial history sync so pairing doesn't bloat db/webchat.db on low-disk VPS hosts.
+	cfg.FullSyncDaysLimit = proto.Uint32(30)
+	cfg.FullSyncSizeMbLimit = proto.Uint32(64)
+	cfg.StorageQuotaMb = proto.Uint32(128)
+	cfg.InlineInitialPayloadInE2EeMsg = proto.Bool(true)
+	cfg.OnDemandReady = proto.Bool(true)
+	cfg.SupportGroupHistory = proto.Bool(true)
+	cfg.SupportInlineContacts = proto.Bool(true)
+	cfg.SupportCagReactionsAndPolls = proto.Bool(true)
+	cfg.SupportMessageAssociation = proto.Bool(true)
+	return cfg
+}
+
+// applyCompanionProfile configures store.DeviceProps and store.BaseClientPayload
+// cleanly for either "web" (standard Chrome Web companion, reliable on all
+// accounts including WhatsApp Business) or "android" (Android companion while
+// keeping BaseClientPayload aligned with whatsmeow's real 2.3000.x Web BuildHash
+// so WhatsApp doesn't reject a mismatched Android UserAgent + Web BuildHash).
+func applyCompanionProfile(mode string) {
+	snapshotDefaultWhatsmeowPayloads()
+	companionProfileMu.Lock()
+	defer companionProfileMu.Unlock()
+
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if origBaseClientPayload != nil {
+		store.BaseClientPayload = proto.Clone(origBaseClientPayload).(*waWa6.ClientPayload)
+	}
+	var baseHist *waCompanionReg.DeviceProps_HistorySyncConfig
+	if origDeviceProps != nil {
+		store.DeviceProps = proto.Clone(origDeviceProps).(*waCompanionReg.DeviceProps)
+		baseHist = origDeviceProps.HistorySyncConfig
+	}
+	if store.DeviceProps == nil {
+		return
+	}
+
+	store.DeviceProps.RequireFullSync = proto.Bool(false)
+	store.DeviceProps.HistorySyncConfig = buildSlimHistorySyncConfig(baseHist)
+
+	if norm == "android" {
 		store.DeviceProps.Os = proto.String("Android")
 		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_ANDROID_PHONE.Enum()
-		// Request recent history only (with OnDemandReady) so pairing doesn't dump
-		// gigabytes of year-old history into db/webchat.db when Web UI is off.
-		store.DeviceProps.RequireFullSync = proto.Bool(false)
-		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
-			FullSyncDaysLimit:             proto.Uint32(30),
-			FullSyncSizeMbLimit:           proto.Uint32(64),
-			StorageQuotaMb:                proto.Uint32(128),
-			InlineInitialPayloadInE2EeMsg: proto.Bool(true),
-			OnDemandReady:                 proto.Bool(true),
-			SupportGroupHistory:           proto.Bool(true),
-			SupportInlineContacts:         proto.Bool(true),
-			SupportCagReactionsAndPolls:   proto.Bool(true),
-		}
 		store.DeviceProps.Version = &waCompanionReg.DeviceProps_AppVersion{
 			Primary:    proto.Uint32(2),
-			Secondary:  proto.Uint32(24),
-			Tertiary:   proto.Uint32(24),
+			Secondary:  proto.Uint32(26),
+			Tertiary:   proto.Uint32(20),
 			Quaternary: proto.Uint32(0),
 		}
+		return
 	}
-	if store.BaseClientPayload != nil && store.BaseClientPayload.UserAgent != nil {
-		store.BaseClientPayload.UserAgent.Platform = waWa6.ClientPayload_UserAgent_ANDROID.Enum()
-		store.BaseClientPayload.UserAgent.Device = proto.String("SM-G900F")
-		store.BaseClientPayload.UserAgent.Manufacturer = proto.String("Samsung")
-		store.BaseClientPayload.UserAgent.OsVersion = proto.String("14")
-		store.BaseClientPayload.UserAgent.OsBuildNumber = proto.String("UP1A.231005.007")
-		store.BaseClientPayload.WebInfo = nil
+
+	// Default "web" profile: standard Chrome companion matching whatsmeow's
+	// built-in 2.3000.x AppVersion & BuildHash.
+	store.DeviceProps.Os = proto.String("NopeBot")
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+	store.DeviceProps.Version = &waCompanionReg.DeviceProps_AppVersion{
+		Primary:   proto.Uint32(10),
+		Secondary: proto.Uint32(15),
+		Tertiary:  proto.Uint32(7),
+	}
+}
+
+func configuredPairingMode() string {
+	companionProfileMu.Lock()
+	override := nextPairModeOverride
+	nextPairModeOverride = ""
+	companionProfileMu.Unlock()
+	if override != "" {
+		return override
+	}
+	if conf, err := config.LoadConfig(); err == nil && conf != nil {
+		switch strings.ToLower(strings.TrimSpace(conf.Settings.PairingMode)) {
+		case "web", "chrome":
+			return "web"
+		case "android":
+			return "android"
+		}
+	}
+	return "auto"
+}
+
+func configureAndroidCompanion() {
+	mode := configuredPairingMode()
+	if mode == "web" {
+		applyCompanionProfile("web")
+	} else {
+		applyCompanionProfile("android")
 	}
 }
 
@@ -214,6 +294,22 @@ func registerClient(client *whatsmeow.Client) {
 	}
 	clientsMu.Lock()
 	activeClients[client.Store.ID.String()] = client
+	clientsMu.Unlock()
+	if webHub != nil {
+		webHub.Broadcast("accounts_updated", nil)
+	}
+}
+
+func unregisterClient(client *whatsmeow.Client) {
+	if client == nil {
+		return
+	}
+	clientsMu.Lock()
+	for k, c := range activeClients {
+		if c == client {
+			delete(activeClients, k)
+		}
+	}
 	clientsMu.Unlock()
 	if webHub != nil {
 		webHub.Broadcast("accounts_updated", nil)
@@ -232,6 +328,13 @@ func attachClientHandlers(client *whatsmeow.Client) {
 		case *events.Disconnected:
 			if webHub != nil {
 				webHub.Broadcast("accounts_updated", nil)
+			}
+		case *events.LoggedOut:
+			fmt.Printf("\n⚠️ Bot session logged out (reason=%s). Run 'add' to re-pair.\n", v.Reason)
+			unregisterClient(client)
+		case *events.StreamError:
+			if v.Code == "516" {
+				fmt.Println("\n⚠️ [PAIR/STREAM] WhatsApp returned stream:error 516 (device link rejected by server).")
 			}
 		case *events.HistorySync:
 			if webHub != nil {
@@ -288,6 +391,9 @@ func attachClientHandlers(client *whatsmeow.Client) {
 }
 
 func setupExistingClient(deviceStore *store.Device) {
+	if deviceStore == nil || deviceStore.ID == nil {
+		return
+	}
 	utils.WrapDeviceForStatusBroadcast(deviceStore)
 	clientLog := waLog.Stdout("Client", "INFO", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
@@ -300,27 +406,57 @@ func setupExistingClient(deviceStore *store.Device) {
 	registerClient(client)
 }
 
-// pairNewAndroidCompanion is the PairSessionFunc invoked strictly one-at-a-time
-// by pairing.Queue so multiple buyers never collide on QR codes.
-func pairNewAndroidCompanion(ctx context.Context, emitQR func(code string)) (string, error) {
-	if dbContainer == nil {
-		return "", fmt.Errorf("database container not initialized")
-	}
+func attemptPairWithMode(ctx context.Context, mode string, emitQR func(code string)) (string, error) {
+	applyCompanionProfile(mode)
+
 	deviceStore := dbContainer.NewDevice()
 	utils.WrapDeviceForStatusBroadcast(deviceStore)
 	clientLog := waLog.Stdout("Client", "INFO", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
+
+	connectedCh := make(chan struct{}, 1)
+	stream516Ch := make(chan string, 1)
+	loggedOutCh := make(chan string, 1)
+
+	pairHandlerID := client.AddEventHandler(func(evt interface{}) {
+		switch v := evt.(type) {
+		case *events.Connected:
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+		case *events.StreamError:
+			if v.Code == "516" {
+				select {
+				case stream516Ch <- v.Code:
+				default:
+				}
+			}
+		case *events.LoggedOut:
+			select {
+			case loggedOutCh <- v.Reason.String():
+			default:
+			}
+		}
+	})
 	attachClientHandlers(client)
 
 	qrChan, err := client.GetQRChannel(ctx)
 	if err != nil {
+		client.RemoveEventHandler(pairHandlerID)
 		return "", fmt.Errorf("get QR channel: %w", err)
 	}
 	if err := client.Connect(); err != nil {
+		client.RemoveEventHandler(pairHandlerID)
 		if webHub != nil {
 			webHub.PublishQREvent("error")
 		}
 		return "", fmt.Errorf("connect: %w", err)
+	}
+
+	modeLabel := "Android Companion"
+	if mode == "web" {
+		modeLabel = "Web (Chrome) Companion"
 	}
 
 	paired := false
@@ -330,33 +466,113 @@ func pairNewAndroidCompanion(ctx context.Context, emitQR func(code string)) (str
 			if webHub != nil {
 				webHub.PublishQR(evt.Code)
 			}
-			config := qrterminal.Config{Level: qrterminal.L, Writer: os.Stdout, HalfBlocks: true}
+			qrCfg := qrterminal.Config{Level: qrterminal.L, Writer: os.Stdout, HalfBlocks: true}
 			fmt.Println("\n=================================================")
-			fmt.Println("Scan this QR code to link a new WhatsApp account:")
+			fmt.Printf("Scan this QR code [%s]:\n", modeLabel)
 			fmt.Println("(Also live in the WhatsApp Web UI & /pair/<token>)")
 			fmt.Println("=================================================")
-			qrterminal.GenerateWithConfig(evt.Code, config)
+			qrterminal.GenerateWithConfig(evt.Code, qrCfg)
 		} else {
-			fmt.Println("Login event:", evt.Event)
-			if webHub != nil {
-				webHub.PublishQREvent(evt.Event)
-			}
+			fmt.Printf("Login event [%s]: %s\n", modeLabel, evt.Event)
 			if evt.Event == "success" {
 				paired = true
+			} else if webHub != nil {
+				webHub.PublishQREvent(evt.Event)
 			}
 		}
 	}
 
-	if paired && client.Store.ID != nil {
-		registerClient(client)
-		return client.Store.ID.ToNonAD().User, nil
+	cleanupRejected := func() {
+		client.RemoveEventHandler(pairHandlerID)
+		client.Disconnect()
+		unregisterClient(client)
+		// Delete rejected/half-paired device from SQLite so it doesn't linger as a 401 zombie.
+		_ = deviceStore.Delete(context.Background())
 	}
 
-	client.Disconnect()
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	if !paired || client.Store.ID == nil {
+		cleanupRejected()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("pairing did not complete")
 	}
-	return "", fmt.Errorf("pairing did not complete")
+
+	// Wait for post-pair 515 reconnect -> Connected, or catch immediate 516 / LoggedOut rejection!
+	fmt.Printf("⏳ Verifying %s handshake with WhatsApp...\n", modeLabel)
+	verifyTimer := time.NewTimer(20 * time.Second)
+	defer verifyTimer.Stop()
+
+	select {
+	case <-connectedCh:
+		client.RemoveEventHandler(pairHandlerID)
+		registerClient(client)
+		if webHub != nil {
+			webHub.PublishQREvent("success")
+		}
+		return client.Store.ID.ToNonAD().User, nil
+	case <-stream516Ch:
+		cleanupRejected()
+		return "", errPairStream516
+	case reason := <-loggedOutCh:
+		cleanupRejected()
+		return "", fmt.Errorf("%w (logged out: %s)", errPairStream516, reason)
+	case <-ctx.Done():
+		cleanupRejected()
+		return "", ctx.Err()
+	case <-verifyTimer.C:
+		if client.IsConnected() && client.IsLoggedIn() {
+			client.RemoveEventHandler(pairHandlerID)
+			registerClient(client)
+			if webHub != nil {
+				webHub.PublishQREvent("success")
+			}
+			return client.Store.ID.ToNonAD().User, nil
+		}
+		cleanupRejected()
+		return "", fmt.Errorf("%w (post-pair verification timed out)", errPairStream516)
+	}
+}
+
+// pairNewAndroidCompanion is the PairSessionFunc invoked strictly one-at-a-time
+// by pairing.Queue so multiple buyers never collide on QR codes.
+// In "auto" mode, if WhatsApp rejects Android companion pairing with stream:error 516,
+// it automatically wipes the rejected device, switches to standard Web (Chrome) mode,
+// and emits a fresh QR code in the same session.
+func pairNewAndroidCompanion(ctx context.Context, emitQR func(code string)) (string, error) {
+	if dbContainer == nil {
+		return "", fmt.Errorf("database container not initialized")
+	}
+
+	mode := configuredPairingMode()
+	if mode == "web" {
+		return attemptPairWithMode(ctx, "web", emitQR)
+	}
+	if mode == "android" {
+		return attemptPairWithMode(ctx, "android", emitQR)
+	}
+
+	// Auto mode: try clean Android companion first (View-Once compatible); on stream:error 516,
+	// automatically fall back to standard Web (Chrome) companion and emit a fresh QR.
+	accID, err := attemptPairWithMode(ctx, "android", emitQR)
+	if err == nil {
+		return accID, nil
+	}
+	if !strings.Contains(err.Error(), "516") || ctx.Err() != nil {
+		return "", err
+	}
+
+	fmt.Println("\n⚠️ Android companion pairing was rejected by WhatsApp (stream:error 516).")
+	fmt.Println("🔄 Automatically switching to standard Web (Chrome) companion mode and generating a fresh QR code...")
+	fmt.Println("   (Tip: set \"pairingMode\": \"web\" in config.json or run 'add web' to skip straight to Chrome mode.)")
+
+	accID, webErr := attemptPairWithMode(ctx, "web", emitQR)
+	if webErr != nil && strings.Contains(webErr.Error(), "516") {
+		fmt.Println("\n❌ WhatsApp also returned stream:error 516 in Web (Chrome) mode.")
+		fmt.Println("   This usually happens on affected WhatsApp Business accounts or after too many rapid QR retries.")
+		fmt.Println("   Try waiting 5-15 minutes, check Linked Devices limit (max 4), or test on a personal WhatsApp account.")
+	}
+	return accID, webErr
 }
 
 func startTenantExpiryReaper(stopCh <-chan struct{}, mgr *botAccountManager) {
@@ -653,6 +869,16 @@ func main() {
 
 			switch text {
 			case "add":
+				_ = accountMgr.StartPairing()
+			case "add web", "add chrome":
+				companionProfileMu.Lock()
+				nextPairModeOverride = "web"
+				companionProfileMu.Unlock()
+				_ = accountMgr.StartPairing()
+			case "add android":
+				companionProfileMu.Lock()
+				nextPairModeOverride = "android"
+				companionProfileMu.Unlock()
 				_ = accountMgr.StartPairing()
 			case "list":
 				clientsMu.Lock()

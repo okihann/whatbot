@@ -10,9 +10,10 @@ import (
 
 // BotSettings holds general settings for the bot.
 type BotSettings struct {
-	BotName   string   `json:"botName"`
-	Prefix    string   `json:"prefix"`
-	OwnerJIDs []string `json:"ownerJIDs"`
+	BotName     string   `json:"botName"`
+	Prefix      string   `json:"prefix"`
+	OwnerJIDs   []string `json:"ownerJIDs"`
+	PairingMode string   `json:"pairingMode,omitempty"` // "auto" (default), "web", or "android"
 }
 
 // APISettings holds optional API keys (used as fallback when .env is unset).
@@ -92,9 +93,10 @@ func IsPlaceholderSecret(s string) bool {
 func defaultConfig() *Config {
 	return &Config{
 		Settings: BotSettings{
-			BotName:   "NopeBot",
-			Prefix:    ".",
-			OwnerJIDs: []string{},
+			BotName:     "NopeBot",
+			Prefix:      ".",
+			OwnerJIDs:   []string{},
+			PairingMode: "auto",
 		},
 		WebServer: WebServerSettings{
 			Enabled: false,
@@ -139,6 +141,14 @@ func applyConfigDefaults(conf *Config) {
 	}
 	if conf.Settings.OwnerJIDs == nil {
 		conf.Settings.OwnerJIDs = []string{}
+	}
+	switch strings.ToLower(strings.TrimSpace(conf.Settings.PairingMode)) {
+	case "web", "chrome":
+		conf.Settings.PairingMode = "web"
+	case "android":
+		conf.Settings.PairingMode = "android"
+	default:
+		conf.Settings.PairingMode = "auto"
 	}
 
 	if strings.TrimSpace(conf.WebServer.Host) == "" {
