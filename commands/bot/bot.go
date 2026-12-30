@@ -389,7 +389,7 @@ func cmdNSFW(client *whatsmeow.Client, msg *events.Message, args []string) {
 		return !cur
 	}
 	if msg.Info.IsGroup {
-		isAdmin, _ := handlers.IsGroupAdmin(client, msg.Info.Chat, msg.Info.Sender)
+		isAdmin, _ := handlers.IsMessageGroupAdmin(client, msg)
 		if !isAdmin && !isOwner {
 			utils.SendReply(client, msg.Info.Chat, "🛡️ Group Admin required to toggle NSFW.")
 			return

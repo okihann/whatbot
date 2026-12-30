@@ -144,3 +144,18 @@ func TestRichFixHydrationAndGenAIPrimitive(t *testing.T) {
 		t.Fatalf("expected EditedMessage to reference original message")
 	}
 }
+
+func TestFormatMenuDescPrefixAndCleanTruncation(t *testing.T) {
+	// Prefix alignment: "/" replaces "Usage: ." and "Contoh: ."
+	got := formatMenuDesc("Set your AFK status with an optional reason. Usage: .afk [reason]", "/", 78)
+	if !strings.Contains(got, "Usage: /afk [reason]") || strings.Contains(got, ".afk") {
+		t.Fatalf("expected slash prefix in description, got %q", got)
+	}
+
+	// Long description with trailing Usage: trims cleanly at the main sentence instead of "<I..."
+	longDesc := "Reply anonymously to a confession thread. Usage: .balasconfess <ID> <message>"
+	trimmed := formatMenuDesc(longDesc, "/", 68)
+	if trimmed != "Reply anonymously to a confession thread." {
+		t.Fatalf("expected clean sentence trim, got %q", trimmed)
+	}
+}

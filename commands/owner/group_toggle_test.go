@@ -12,7 +12,7 @@ import (
 	waTypes "go.mau.fi/whatsmeow/types"
 )
 
-func TestDisableAndEnableGroupSyncsBotStore(t *testing.T) {
+func TestDisableAndEnableGroupIsolatedPerAccount(t *testing.T) {
 	tmp := t.TempDir()
 	t.Chdir(tmp)
 	botStore, err := db.OpenBotStore(filepath.Join(tmp, "botdata.db"))
@@ -26,56 +26,59 @@ func TestDisableAndEnableGroupSyncsBotStore(t *testing.T) {
 		_ = botStore.Close()
 	}()
 
-	botJID := waTypes.NewJID("6289518982654", waTypes.DefaultUserServer)
-	client := &whatsmeow.Client{Store: &store.Device{ID: &botJID}}
+	botAJID := waTypes.NewJID("628111111111", waTypes.DefaultUserServer)
+	botBJID := waTypes.NewJID("6289518982654", waTypes.DefaultUserServer)
+	clientA := &whatsmeow.Client{Store: &store.Device{ID: &botAJID}}
+	clientB := &whatsmeow.Client{Store: &store.Device{ID: &botBJID}}
 
-	const groupID = "120363000000000000@g.us"
+	const sharedGroup = "120363000000000000@g.us"
+	const otherGroup = "120363111111111111@g.us"
 	cats := allCommandCategories()
-	if err := setTenantGroupsDisabled(client, true); err != nil {
-		t.Fatalf("setTenantGroupsDisabled(true): %v", err)
+
+	// Both linked accounts turn on All-Groups Lock and disable sharedGroup.
+	if err := setTenantGroupsDisabled(clientA, true); err != nil {
+		t.Fatalf("setTenantGroupsDisabled A: %v", err)
 	}
-	if err := disableGroupInStores(groupID, cats); err != nil {
-		t.Fatalf("disableGroupInStores: %v", err)
+	if err := disableGroupForAccount(clientAccountID(clientA), sharedGroup, cats); err != nil {
+		t.Fatalf("disableGroupForAccount A: %v", err)
+	}
+	if err := setTenantGroupsDisabled(clientB, true); err != nil {
+		t.Fatalf("setTenantGroupsDisabled B: %v", err)
+	}
+	if err := disableGroupForAccount(clientAccountID(clientB), sharedGroup, cats); err != nil {
+		t.Fatalf("disableGroupForAccount B: %v", err)
 	}
 
-	gcfg, err := botStore.GetGroupConfig(groupID)
-	if err != nil {
-		t.Fatalf("GetGroupConfig after disable: %v", err)
+	if !handlers.IsGroupDisabled(clientA, sharedGroup) || !handlers.IsGroupDisabled(clientB, sharedGroup) {
+		t.Fatal("expected sharedGroup disabled on both accounts")
 	}
-	if !gcfg.Banned || gcfg.ExplicitlyEnabled || gcfg.WelcomeEnabled || gcfg.GoodbyeEnabled || !gcfg.DisabledCategories["general"] {
-		t.Fatalf("expected group banned & categories/welcome/goodbye disabled in BotStore, got %+v", gcfg)
-	}
-	if !handlers.IsGroupDisabled(client, groupID) {
-		t.Fatal("expected group to report disabled")
-	}
-	if !handlers.IsGroupDisabled(client, "120363111111111111@g.us") {
-		t.Fatal("expected unlisted group to report disabled under tenant All-Groups Lock")
+	if !handlers.IsGroupDisabled(clientA, otherGroup) || !handlers.IsGroupDisabled(clientB, otherGroup) {
+		t.Fatal("expected unlisted group disabled under All-Groups Lock on both accounts")
 	}
 
-	// Re-enabling a single group unlocks only that group.
-	if err := enableGroupInStores(groupID); err != nil {
-		t.Fatalf("enableGroupInStores: %v", err)
+	// Account B enables sharedGroup ONLY -> MUST unlock Account B without unlocking Account A!
+	if err := enableGroupForAccount(clientAccountID(clientB), sharedGroup); err != nil {
+		t.Fatalf("enableGroupForAccount B: %v", err)
 	}
-	gcfg, err = botStore.GetGroupConfig(groupID)
-	if err != nil {
-		t.Fatalf("GetGroupConfig after enable: %v", err)
+	if handlers.IsGroupDisabled(clientB, sharedGroup) {
+		t.Fatal("expected sharedGroup enabled on Account B")
 	}
-	if gcfg.Banned || !gcfg.ExplicitlyEnabled || !gcfg.WelcomeEnabled || len(gcfg.DisabledCategories) != 0 {
-		t.Fatalf("expected group re-enabled in BotStore, got %+v", gcfg)
+	if !handlers.IsGroupDisabled(clientA, sharedGroup) {
+		t.Fatal("expected sharedGroup to STAY DISABLED on Account A when only Account B ran .enablegroup")
 	}
-	if handlers.IsGroupDisabled(client, groupID) {
-		t.Fatal("expected explicitly enabled group to be active")
-	}
-	if !handlers.IsGroupDisabled(client, "120363111111111111@g.us") {
-		t.Fatal("expected other group to stay disabled until .enablegroup all")
+	if !handlers.IsGroupDisabled(clientB, otherGroup) {
+		t.Fatal("expected otherGroup to remain disabled on Account B until .enablegroup all")
 	}
 
-	// Clearing tenant lock re-enables all other groups too.
-	if err := setTenantGroupsDisabled(client, false); err != nil {
-		t.Fatalf("setTenantGroupsDisabled(false): %v", err)
+	// Clearing tenant lock on Account B unlocks Account B's otherGroup without touching Account A.
+	if err := setTenantGroupsDisabled(clientB, false); err != nil {
+		t.Fatalf("setTenantGroupsDisabled B false: %v", err)
 	}
-	if handlers.IsGroupDisabled(client, "120363111111111111@g.us") {
-		t.Fatal("expected other group to be enabled after clearing tenant All-Groups Lock")
+	if handlers.IsGroupDisabled(clientB, otherGroup) {
+		t.Fatal("expected otherGroup enabled on Account B after clearing lock")
+	}
+	if !handlers.IsGroupDisabled(clientA, otherGroup) {
+		t.Fatal("expected otherGroup to stay disabled on Account A")
 	}
 }
 

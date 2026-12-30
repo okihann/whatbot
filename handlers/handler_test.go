@@ -176,12 +176,14 @@ func TestDisabledGroupBlocksOwnerNormalCmdsMiddlewaresAndParticipants(t *testing
 		t.Fatalf("expected owner .enablegroup to run inside disabled group, got %d", enableCalled)
 	}
 
-	// Explicitly enabling this single group unlocks ONLY this group while other groups stay locked.
-	gcfg, _ := botStore.GetGroupConfig(unlistedGroup.String())
-	gcfg.Banned = false
-	gcfg.ExplicitlyEnabled = true
-	if err := botStore.SaveGroupConfig(gcfg); err != nil {
-		t.Fatalf("SaveGroupConfig: %v", err)
+	// Explicitly enabling this single group for THIS account unlocks ONLY this group on THIS account.
+	if err := botStore.SaveTenantGroupState(&db.TenantGroupState{
+		AccountID:         "628111111111",
+		GroupJID:          unlistedGroup.String(),
+		Banned:            false,
+		ExplicitlyEnabled: true,
+	}); err != nil {
+		t.Fatalf("SaveTenantGroupState: %v", err)
 	}
 	if IsGroupDisabled(client, unlistedGroup.String()) {
 		t.Fatal("expected explicitly enabled group to be active even while tenant GroupsDisabled=true")
@@ -196,3 +198,30 @@ func TestDisabledGroupBlocksOwnerNormalCmdsMiddlewaresAndParticipants(t *testing
 		t.Fatalf("expected .ping to run after group re-enabled, got %d", pingCalled)
 	}
 }
+
+func TestIsButtonReplyForOtherBot(t *testing.T) {
+	botAJID := waTypes.NewJID("628111111111", waTypes.DefaultUserServer)
+	botBJID := waTypes.NewJID("628222222222", waTypes.DefaultUserServer)
+	clientA := &whatsmeow.Client{Store: &store.Device{ID: &botAJID}}
+	clientB := &whatsmeow.Client{Store: &store.Device{ID: &botBJID}}
+
+	// Button tap quoting Bot B's interactive message.
+	btnTap := &events.Message{
+		Message: &waE2E.Message{
+			InteractiveResponseMessage: &waE2E.InteractiveResponseMessage{
+				Body: &waE2E.InteractiveResponseMessage_Body{Text: proto.String("👥 Group: EN")},
+				ContextInfo: &waE2E.ContextInfo{
+					Participant: proto.String(botBJID.String()),
+				},
+			},
+		},
+	}
+
+	if !IsButtonReplyForOtherBot(clientA, btnTap) {
+		t.Fatal("expected Bot A to ignore button tap quoting Bot B's message")
+	}
+	if IsButtonReplyForOtherBot(clientB, btnTap) {
+		t.Fatal("expected Bot B to handle button tap quoting its own message")
+	}
+}
+

@@ -27,10 +27,31 @@ func init() {
 	})
 }
 
-func enableGroupInStores(groupID string) error {
+func enableGroupForAccount(accountID, groupID string) error {
 	var firstErr error
+	store := db.GetBotStore()
+	if store != nil && accountID != "" {
+		if err := store.SaveTenantGroupState(&db.TenantGroupState{
+			AccountID:         accountID,
+			GroupJID:          groupID,
+			Banned:            false,
+			ExplicitlyEnabled: true,
+		}); err != nil {
+			firstErr = err
+		}
+		// Clear any previously disabled categories/commands on the group config
+		// without changing other linked accounts' per-account lock states.
+		if gcfg, err := store.GetGroupConfig(groupID); err == nil && gcfg != nil {
+			if len(gcfg.DisabledCategories) > 0 || len(gcfg.DisabledCommands) > 0 {
+				gcfg.DisabledCategories = make(map[string]bool)
+				gcfg.DisabledCommands = make(map[string]bool)
+				_ = store.SaveGroupConfig(gcfg)
+			}
+		}
+		return firstErr
+	}
 
-	if store := db.GetBotStore(); store != nil {
+	if store != nil {
 		gcfg, err := store.GetGroupConfig(groupID)
 		if err != nil {
 			firstErr = err
@@ -63,8 +84,8 @@ func enableGroupInStores(groupID string) error {
 	return firstErr
 }
 
-// executeEnableGroup enables all categories and welcome messages in the current
-// group, or clears the All-Groups Lock and re-enables every group with "all".
+// executeEnableGroup enables this bot account in the current group, or clears
+// this account's All-Groups Lock and re-enables all its groups with "all".
 func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	if !handlers.IsBotOrTenantOwner(client, msg, conf) {
@@ -72,10 +93,14 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 		return
 	}
 
+	accountID := clientAccountID(client)
 	arg := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
 	if arg == "all" {
 		if err := setTenantGroupsDisabled(client, false); err != nil {
 			fmt.Printf("Could not clear tenant GroupsDisabled flag: %v\n", err)
+		}
+		if store := db.GetBotStore(); store != nil && accountID != "" {
+			_ = store.ClearTenantGroupStates(accountID, false, true)
 		}
 
 		seen := make(map[string]bool)
@@ -96,11 +121,11 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 				addTarget(g.JID.ToNonAD().String())
 			}
 		}
-		if store := db.GetBotStore(); store != nil {
-			if existing, err := store.ListAllGroupConfigs(); err == nil {
-				for _, gcfg := range existing {
-					if gcfg != nil {
-						addTarget(gcfg.GroupJID)
+		if store := db.GetBotStore(); store != nil && accountID != "" {
+			if states, err := store.ListTenantGroupStates(accountID); err == nil {
+				for _, st := range states {
+					if st != nil {
+						addTarget(st.GroupJID)
 					}
 				}
 			}
@@ -108,13 +133,13 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 
 		updated, failed := 0, 0
 		for _, gid := range targets {
-			if err := enableGroupInStores(gid); err != nil {
+			if err := enableGroupForAccount(accountID, gid); err != nil {
 				failed++
 			} else {
 				updated++
 			}
 		}
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ *All-Groups Lock is now OFF.*\nRe-enabled all features in *%d* group(s) (failed: *%d*).", updated, failed))
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ *All-Groups Lock is now OFF* (`%s`).\nRe-enabled all features in *%d* group(s) (failed: *%d*).", accountID, updated, failed))
 		return
 	}
 
@@ -124,7 +149,7 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 	}
 
 	groupID := msg.Info.Chat.ToNonAD().String()
-	if err := enableGroupInStores(groupID); err != nil {
+	if err := enableGroupForAccount(accountID, groupID); err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Could not re-enable group: %v", err))
 		return
 	}

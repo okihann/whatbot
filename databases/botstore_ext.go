@@ -66,6 +66,15 @@ func initExtraSchema(conn *sql.DB) error {
 		created_at  INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (blocker_jid, blocked_jid)
 	);
+
+	CREATE TABLE IF NOT EXISTS tenant_group_states (
+		account_id         TEXT NOT NULL,
+		group_jid          TEXT NOT NULL,
+		banned             INTEGER NOT NULL DEFAULT 0,
+		explicitly_enabled INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (account_id, group_jid)
+	);
+	CREATE INDEX IF NOT EXISTS idx_tgs_account ON tenant_group_states (account_id);
 	`
 	if _, err := conn.Exec(extra); err != nil {
 		return err
@@ -340,3 +349,90 @@ func (s *BotStore) IsConfessBlocked(blocker, sender string) bool {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM confess_blocks WHERE blocker_jid = ? AND blocked_jid = ?`, blocker, sender).Scan(&count)
 	return count > 0
 }
+
+// --- Per-Account Group Enable/Disable State ---
+
+// TenantGroupState isolates group ban/enable overrides per linked bot account
+// so multiple linked bots in the same group never unlock or count each other's groups.
+type TenantGroupState struct {
+	AccountID         string
+	GroupJID          string
+	Banned            bool
+	ExplicitlyEnabled bool
+}
+
+func (s *BotStore) GetTenantGroupState(accountID, groupJID string) (*TenantGroupState, bool, error) {
+	if s == nil || accountID == "" || groupJID == "" {
+		return nil, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var banned, explicit int
+	err := s.db.QueryRow(`SELECT banned, explicitly_enabled FROM tenant_group_states WHERE account_id = ? AND group_jid = ?`, accountID, groupJID).Scan(&banned, &explicit)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &TenantGroupState{
+		AccountID:         accountID,
+		GroupJID:          groupJID,
+		Banned:            banned != 0,
+		ExplicitlyEnabled: explicit != 0,
+	}, true, nil
+}
+
+func (s *BotStore) SaveTenantGroupState(st *TenantGroupState) error {
+	if s == nil || st == nil || st.AccountID == "" || st.GroupJID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO tenant_group_states (account_id, group_jid, banned, explicitly_enabled)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(account_id, group_jid) DO UPDATE SET
+			banned = excluded.banned,
+			explicitly_enabled = excluded.explicitly_enabled
+	`, st.AccountID, st.GroupJID, boolInt(st.Banned), boolInt(st.ExplicitlyEnabled))
+	return err
+}
+
+func (s *BotStore) ListTenantGroupStates(accountID string) ([]*TenantGroupState, error) {
+	if s == nil || accountID == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT group_jid, banned, explicitly_enabled FROM tenant_group_states WHERE account_id = ?`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*TenantGroupState
+	for rows.Next() {
+		var gid string
+		var banned, explicit int
+		if rows.Scan(&gid, &banned, &explicit) == nil {
+			out = append(out, &TenantGroupState{
+				AccountID:         accountID,
+				GroupJID:          gid,
+				Banned:            banned != 0,
+				ExplicitlyEnabled: explicit != 0,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *BotStore) ClearTenantGroupStates(accountID string, banned, explicit bool) error {
+	if s == nil || accountID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE tenant_group_states SET banned = ?, explicitly_enabled = ? WHERE account_id = ?`, boolInt(banned), boolInt(explicit), accountID)
+	return err
+}
+

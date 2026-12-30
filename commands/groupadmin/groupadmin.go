@@ -757,17 +757,23 @@ func cmdListTimezone(client *whatsmeow.Client, msg *events.Message, args []strin
 func cmdSetLang(client *whatsmeow.Client, msg *events.Message, args []string) {
 	fields := strings.Fields(strings.ToLower(strings.TrimSpace(strings.Join(args, " "))))
 	if len(fields) == 0 || (fields[0] != "id" && fields[0] != "en") {
+		conf, _ := config.LoadConfig()
+		prefix := "."
+		if conf != nil && strings.TrimSpace(conf.Settings.Prefix) != "" {
+			prefix = strings.TrimSpace(conf.Settings.Prefix)
+		}
 		btns := []utils.QuickReply{
-			{ID: ".setlang id", Text: "🇮🇩 Bahasa Indonesia"},
-			{ID: ".setlang en", Text: "🇬🇧 English"},
+			{ID: prefix + "setlang id", Text: "🇮🇩 Bahasa Indonesia"},
+			{ID: prefix + "setlang en", Text: "🇬🇧 English"},
 		}
 		if msg.Info.IsGroup {
 			btns = append(btns,
-				utils.QuickReply{ID: ".setlang id group", Text: "👥 Group: ID"},
-				utils.QuickReply{ID: ".setlang en group", Text: "👥 Group: EN"},
+				utils.QuickReply{ID: prefix + "setlang id group", Text: "👥 Group: ID"},
+				utils.QuickReply{ID: prefix + "setlang en group", Text: "👥 Group: EN"},
 			)
 		}
-		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "🌐 Language / Bahasa", i18n.TMsg(client, msg, "lang.usage"), "NopeBot i18n", btns)
+		usage := strings.ReplaceAll(i18n.TMsg(client, msg, "lang.usage"), ".setlang", prefix+"setlang")
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "🌐 Language / Bahasa", usage, "NopeBot i18n", btns)
 		return
 	}
 	lang := fields[0]
@@ -782,7 +788,7 @@ func cmdSetLang(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 	if msg.Info.IsGroup && len(fields) >= 2 && (fields[1] == "group" || fields[1] == "grup") {
 		conf, _ := config.LoadConfig()
-		isAdmin, _ := handlers.IsGroupAdmin(client, msg.Info.Chat, msg.Info.Sender)
+		isAdmin, _ := handlers.IsMessageGroupAdmin(client, msg)
 		if !isAdmin && !handlers.IsBotOrTenantOwner(client, msg, conf) {
 			utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "err.admin_only"))
 			return
@@ -803,7 +809,7 @@ func cmdSetLang(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	if msg.Info.IsGroup {
 		conf, _ := config.LoadConfig()
-		isAdmin, _ := handlers.IsGroupAdmin(client, msg.Info.Chat, msg.Info.Sender)
+		isAdmin, _ := handlers.IsMessageGroupAdmin(client, msg)
 		if isAdmin || handlers.IsBotOrTenantOwner(client, msg, conf) {
 			cfg, _ := store.GetGroupConfig(msg.Info.Chat.ToNonAD().String())
 			cfg.Lang = lang
@@ -817,7 +823,7 @@ func cmdSetLang(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 func cmdDebugPriority(client *whatsmeow.Client, msg *events.Message, args []string) {
 	prefixes := handlers.ActivePrefixes(client, msg, nil)
-	isAdmin, botAdmin := handlers.IsGroupAdmin(client, msg.Info.Chat, msg.Info.Sender)
+	isAdmin, botAdmin := handlers.IsMessageGroupAdmin(client, msg)
 	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
 		"🔧 *Debug Priority*\n• Active Prefixes: `%s`\n• Sender Admin: `%v`\n• Bot Admin: `%v`",
 		strings.Join(prefixes, " "), isAdmin, botAdmin,

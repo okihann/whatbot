@@ -126,11 +126,11 @@ func TestMenuHidesRequiresWebCommandsWhenWebOff(t *testing.T) {
 func TestLocalizedRichHelpMenu(t *testing.T) {
 	userCats := menuCategories(false)
 	idMenu := buildRichMenuDataLang(i18n.LangID, "NopeBot", ".", userCats)
-	if idMenu.PrevLabel != "▲ Naik" || idMenu.NextLabel != "▼ Turun" {
+	if idMenu.PrevLabel != "◀ Seblm" || idMenu.NextLabel != "Lanjut ▶" {
 		t.Fatalf("unexpected ID nav labels: %q / %q", idMenu.PrevLabel, idMenu.NextLabel)
 	}
 	enMenu := buildRichMenuDataLang(i18n.LangEN, "NopeBot", ".", userCats)
-	if enMenu.PrevLabel != "▲ Prev" || enMenu.NextLabel != "▼ Next" {
+	if enMenu.PrevLabel != "◀ Prev" || enMenu.NextLabel != "Next ▶" {
 		t.Fatalf("unexpected EN nav labels: %q / %q", enMenu.PrevLabel, enMenu.NextLabel)
 	}
 	if len(idMenu.Categories) == 0 || len(enMenu.Categories) == 0 {

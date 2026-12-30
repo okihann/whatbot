@@ -134,7 +134,7 @@ func groupSecurityMiddleware(client *whatsmeow.Client, msg *events.Message) bool
 	if !hasFilters {
 		return false
 	}
-	isAdmin, botAdmin := handlers.IsGroupAdmin(client, msg.Info.Chat, msg.Info.Sender)
+	isAdmin, botAdmin := handlers.IsMessageGroupAdmin(client, msg)
 	if isAdmin {
 		return false
 	}
@@ -545,10 +545,20 @@ func cmdListBanMember(client *whatsmeow.Client, msg *events.Message, args []stri
 func cmdBanChat(ban bool) func(*whatsmeow.Client, *events.Message, []string) {
 	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
 		store := db.GetBotStore()
-		cfg, _ := store.GetGroupConfig(msg.Info.Chat.ToNonAD().String())
-		cfg.Banned = ban
-		cfg.ExplicitlyEnabled = !ban
-		_ = store.SaveGroupConfig(cfg)
+		groupID := msg.Info.Chat.ToNonAD().String()
+		if client != nil && client.Store != nil && client.Store.ID != nil {
+			_ = store.SaveTenantGroupState(&db.TenantGroupState{
+				AccountID:         client.Store.ID.ToNonAD().User,
+				GroupJID:          groupID,
+				Banned:            ban,
+				ExplicitlyEnabled: !ban,
+			})
+		} else {
+			cfg, _ := store.GetGroupConfig(groupID)
+			cfg.Banned = ban
+			cfg.ExplicitlyEnabled = !ban
+			_ = store.SaveGroupConfig(cfg)
+		}
 		if ban {
 			utils.SendReply(client, msg.Info.Chat, "🚫 This group has been banned from using the bot.")
 		} else {
@@ -558,11 +568,26 @@ func cmdBanChat(ban bool) func(*whatsmeow.Client, *events.Message, []string) {
 }
 
 func cmdBanList(client *whatsmeow.Client, msg *events.Message, args []string) {
-	cfgs, _ := db.GetBotStore().ListAllGroupConfigs()
+	store := db.GetBotStore()
+	seen := make(map[string]bool)
 	var lines []string
-	for _, c := range cfgs {
-		if c.Banned {
-			lines = append(lines, "• `"+c.GroupJID+"`")
+	if client != nil && client.Store != nil && client.Store.ID != nil {
+		if states, err := store.ListTenantGroupStates(client.Store.ID.ToNonAD().User); err == nil {
+			for _, st := range states {
+				if st != nil && st.Banned && !seen[st.GroupJID] {
+					seen[st.GroupJID] = true
+					lines = append(lines, "• `"+st.GroupJID+"`")
+				}
+			}
+		}
+	}
+	if len(lines) == 0 {
+		cfgs, _ := store.ListAllGroupConfigs()
+		for _, c := range cfgs {
+			if c.Banned && !seen[c.GroupJID] {
+				seen[c.GroupJID] = true
+				lines = append(lines, "• `"+c.GroupJID+"`")
+			}
 		}
 	}
 	if len(lines) == 0 {
