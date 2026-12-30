@@ -125,7 +125,7 @@ func runSelfTestStatus(client *whatsmeow.Client, msg *events.Message) {
 	// Check rich HTML5 game card build
 	gameStatus := "✅ 4/4 games"
 	for _, g := range utils.SupportedRichGames {
-		if _, err := utils.RenderRichGameHTML(g, "NopeBot", ".", "TEST01", "SALT0001", "en"); err != nil {
+		if _, err := utils.RenderRichGameHTML(g, "NopeBot", ".", "TEST01", 123456789, "en"); err != nil {
 			gameStatus = fmt.Sprintf("❌ %s: %v", g, err)
 			break
 		}
@@ -325,8 +325,8 @@ func runSelfTestVisual(client *whatsmeow.Client, msg *events.Message) {
 		gid = msg.Info.Chat.ToNonAD().String()
 	}
 	lang := i18n.ResolveLang(client, msg)
-	nonce, salt := utils.IssueGameClaimSession(uid, gid, "2048")
-	if resp, err := utils.SendRichGameCard(client, msg.Info.Chat, "2048", menuData.BotName, menuData.Prefix, nonce, salt, lang); err != nil {
+	nonce, seed := utils.IssueGameClaimSession(uid, gid, "2048")
+	if resp, err := utils.SendRichGameCard(client, msg.Info.Chat, "2048", menuData.BotName, menuData.Prefix, nonce, seed, lang); err != nil {
 		log = append(log, fmt.Sprintf("• Playable Bubble 2048 (`.cardgame`): ❌ %v", err))
 	} else {
 		log = append(log, fmt.Sprintf("• Playable Bubble 2048 (`.cardgame`): ✅ `%s`", resp.ID))

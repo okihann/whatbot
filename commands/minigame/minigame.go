@@ -41,12 +41,12 @@ func init() {
 
 	cmds := []types.Command{
 		{Name: "minigame", Category: "games", RequiresWeb: true, Description: "Open the NopeBot Web Arcade hub (12 playable HTML5 games + in-chat boards).", Execute: cmdArcade("snake")},
-		{Name: "cardgame", Aliases: []string{"htmlgame", "bubblegame"}, Category: "games", Description: "Play a rich HTML5 minigame inside a WhatsApp bubble with .leaderboard score claiming! Usage: .cardgame [2048|minesweeper|snake|tictactoe]", Usage: ".cardgame [2048|minesweeper|snake|tictactoe]", Execute: cmdCardGame},
-		{Name: "claimscore", Aliases: []string{"submitscore", "cscore"}, Category: "games", Description: "Claim a signed score from a rich HTML5 card game onto .leaderboard. Usage: .claimscore <game> <score> <token>", Usage: ".claimscore <game> <score> <token>", Execute: cmdClaimScore},
+		{Name: "cardgame", Aliases: []string{"htmlgame", "bubblegame"}, Category: "games", Description: "Play a rich HTML5 minigame inside a WhatsApp bubble with verified .leaderboard score claiming! Usage: .cardgame [2048|minesweeper|snake|tictactoe]", Usage: ".cardgame [2048|minesweeper|snake|tictactoe]", Execute: cmdCardGame},
+		{Name: "claimscore", Aliases: []string{"submitscore", "cscore"}, Category: "games", Description: "Submit a verified move proof from a rich HTML5 card game onto .leaderboard. Usage: .claimscore <token> <proof>", Usage: ".claimscore <token> <proof>", Execute: cmdClaimScore},
 		{Name: "2048", Category: "games", Description: "Play 2048 inside a WhatsApp bubble card (or `.2048 chat` for chat buttons).", Execute: cmd2048},
 		{Name: "minesweeper", Category: "games", Description: "Play 5x5 Minesweeper inside a WhatsApp bubble card (or `.minesweeper chat` for chat mode).", Execute: cmdMinesweeper},
 		{Name: "sudoku", Category: "games", RequiresWeb: true, Description: "Play Sudoku in the Web Arcade.", Execute: cmdArcade("sudoku")},
-		{Name: "snake", Category: "games", RequiresWeb: true, Description: "Play Snake in the Web Arcade.", Execute: cmdArcade("snake")},
+		{Name: "snake", Category: "games", Description: "Play Snake inside a WhatsApp bubble card (or Web Arcade when `.web on`).", Execute: cmdSnake},
 		{Name: "tetris", Category: "games", RequiresWeb: true, Description: "Play Tetris in the Web Arcade.", Execute: cmdArcade("tetris")},
 		{Name: "flappybird", Category: "games", RequiresWeb: true, Description: "Play Flappy Bird in the Web Arcade.", Execute: cmdArcade("flappybird")},
 		{Name: "breakout", Category: "games", RequiresWeb: true, Description: "Play Breakout in the Web Arcade.", Execute: cmdArcade("breakout")},
@@ -188,9 +188,25 @@ func launchRichCardGame(client *whatsmeow.Client, msg *events.Message, slug stri
 		gid = msg.Info.Chat.ToNonAD().String()
 	}
 	lang := i18n.ResolveLang(client, msg)
-	nonce, salt := utils.IssueGameClaimSession(uid, gid, slug)
-	_, err := utils.SendRichGameCard(client, msg.Info.Chat, slug, botName, prefix, nonce, salt, lang)
+	nonce, seed := utils.IssueGameClaimSession(uid, gid, slug)
+	_, err := utils.SendRichGameCard(client, msg.Info.Chat, slug, botName, prefix, nonce, seed, lang)
 	return err
+}
+
+func cmdSnake(client *whatsmeow.Client, msg *events.Message, args []string) {
+	mode := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	if (mode == "web" || mode == "arcade") && ai.IsWebServerRunning() {
+		cmdArcade("snake")(client, msg, args)
+		return
+	}
+	if err := launchRichCardGame(client, msg, "snake"); err == nil {
+		return
+	}
+	if ai.IsWebServerRunning() {
+		cmdArcade("snake")(client, msg, args)
+		return
+	}
+	utils.SendReply(client, msg.Info.Chat, "❌ Could not send the Snake bubble card. Enable `.web on` to use the Web Arcade fallback.")
 }
 
 func cmdCardGame(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -199,7 +215,7 @@ func cmdCardGame(client *whatsmeow.Client, msg *events.Message, args []string) {
 		utils.SendQuickButtonsOrText(
 			client, msg.Info.Chat,
 			"🎮 Playable Bubble Minigames",
-			"Pick a minigame below to play directly inside a WhatsApp bubble (zero chat spam + signed `.claimscore` for `.leaderboard`!):",
+			"Pick a minigame below to play directly inside a WhatsApp bubble (zero chat spam + server-verified `.claimscore` for `.leaderboard`!):",
 			"Rich HTML5 Arcade",
 			[]utils.QuickReply{
 				{ID: ".cardgame 2048", Text: "🔢 2048"},
@@ -222,27 +238,21 @@ func cmdCardGame(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 func cmdClaimScore(client *whatsmeow.Client, msg *events.Message, args []string) {
 	fields := strings.Fields(strings.Join(args, " "))
-	if len(fields) < 3 {
-		utils.SendReply(client, msg.Info.Chat, "🏆 Usage: `.claimscore <game> <score> <token>`\n_(Tap *Claim Score* inside a `.cardgame` bubble to copy your signed command.)_")
-		return
-	}
-	gameSlug := utils.NormalizeRichGame(fields[0])
-	score, err := strconv.Atoi(fields[1])
-	if err != nil || gameSlug == "" {
-		utils.SendReply(client, msg.Info.Chat, "❌ Invalid game or score. Usage: `.claimscore <2048|minesweeper|snake|tictactoe> <score> <token>`")
+	if len(fields) < 2 {
+		utils.SendReply(client, msg.Info.Chat, "🏆 Usage: `.claimscore <token> <proof>`\n_(Tap *Claim Score* inside a `.cardgame` bubble to copy your verified move proof — scores are replayed and computed on the server.)_")
 		return
 	}
 	uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
-	groupID, verifyErr := utils.VerifyAndConsumeGameClaim(uid, gameSlug, score, fields[2])
+	claim, verifyErr := utils.VerifyAndConsumeGameClaim(uid, fields[0], fields[1])
 	if verifyErr != nil {
-		utils.SendReply(client, msg.Info.Chat, "❌ Could not claim score: "+verifyErr.Error())
+		utils.SendReply(client, msg.Info.Chat, "❌ Could not verify score: "+verifyErr.Error())
 		return
 	}
 
-	// Scale leaderboard points & coins fairly across games.
-	pts := int64(score)
-	if gameSlug == "2048" {
-		pts = max(int64(10), int64(score)/20)
+	// Scale leaderboard points & coins fairly across games from the server-replayed score.
+	pts := int64(claim.Score)
+	if claim.Game == "2048" {
+		pts = max(int64(10), int64(claim.Score)/20)
 	}
 	if pts > 250 {
 		pts = 250
@@ -250,20 +260,21 @@ func cmdClaimScore(client *whatsmeow.Client, msg *events.Message, args []string)
 	coins := max(int64(5), pts/2)
 
 	if store := db.GetBotStore(); store != nil {
+		groupID := claim.GroupID
 		if groupID == "" && msg.Info.IsGroup {
 			groupID = msg.Info.Chat.ToNonAD().String()
 		}
-		_ = store.RecordGameResult(uid, groupID, gameSlug, true, false, pts)
-		_, _ = store.AddBalance(uid, coins, "CardGame score: "+gameSlug)
+		_ = store.RecordGameResult(uid, groupID, claim.Game, true, false, pts)
+		_, _ = store.AddBalance(uid, coins, "CardGame verified score: "+claim.Game)
 	}
 
 	utils.SendQuickButtonsOrText(
 		client, msg.Info.Chat, "",
-		fmt.Sprintf("🏆 *Score Claimed!*\n• Game: *%s*\n• Score: `%d`\n• Leaderboard: `+%d pts` | Coins: `+%d`", handlers.Title(gameSlug), score, pts, coins),
+		fmt.Sprintf("🏆 *Verified Score Claimed!*\n• Game: *%s* (`%d` moves replayed)\n• Verified Score: `%d`\n• Leaderboard: `+%d pts` | Coins: `+%d`", handlers.Title(claim.Game), claim.Moves, claim.Score, pts, coins),
 		"NopeBot Leaderboard",
 		[]utils.QuickReply{
 			{ID: ".leaderboard", Text: "🏆 Leaderboard"},
-			{ID: ".cardgame " + gameSlug, Text: "🔄 Play Again"},
+			{ID: ".cardgame " + claim.Game, Text: "🔄 Play Again"},
 		},
 	)
 }
