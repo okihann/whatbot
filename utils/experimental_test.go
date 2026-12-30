@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -67,5 +68,44 @@ func TestBuildPerViewerMentionMessage(t *testing.T) {
 	}
 	if mentions := m2.GetExtendedTextMessage().GetContextInfo().GetMentionedJID(); len(mentions) != 1 || mentions[0] != "9990002@lid" {
 		t.Fatalf("unexpected bob mentions: %v", mentions)
+	}
+}
+
+func TestEncryptEphemeralGroupSKMsg(t *testing.T) {
+	group := waTypes.NewJID("120363000001", waTypes.GroupServer)
+	sender := waTypes.NewJID("9990001", waTypes.HiddenUserServer)
+
+	ciphertext, err := encryptEphemeralGroupSKMsg(context.Background(), group, sender, "...")
+	if err != nil {
+		t.Fatalf("encryptEphemeralGroupSKMsg: %v", err)
+	}
+	if len(ciphertext) < 32 {
+		t.Fatalf("expected valid signed SenderKey ciphertext, got %d bytes", len(ciphertext))
+	}
+}
+
+func TestBuildGroupWhisperMessageAndTargetResolution(t *testing.T) {
+	target := waTypes.NewJID("9990002", waTypes.HiddenUserServer)
+	msg := BuildGroupWhisperMessage(target, "cuma lu yg bisa lihat chat ini")
+	if got := msg.GetExtendedTextMessage().GetText(); got != "@9990002 cuma lu yg bisa lihat chat ini" {
+		t.Fatalf("unexpected whisper text: %q", got)
+	}
+	if mentions := msg.GetExtendedTextMessage().GetContextInfo().GetMentionedJID(); len(mentions) != 1 || mentions[0] != "9990002@lid" {
+		t.Fatalf("unexpected whisper mentions: %v", mentions)
+	}
+
+	gi := &waTypes.GroupInfo{
+		AddressingMode: waTypes.AddressingModeLID,
+		Participants: []waTypes.GroupParticipant{
+			{
+				JID:         waTypes.NewJID("9990002", waTypes.HiddenUserServer),
+				LID:         waTypes.NewJID("9990002", waTypes.HiddenUserServer),
+				PhoneNumber: waTypes.NewJID("628999778909", waTypes.DefaultUserServer),
+			},
+		},
+	}
+	resolved, ok := resolveGroupParticipantTarget(gi, "628999778909", true)
+	if !ok || resolved.String() != "9990002@lid" {
+		t.Fatalf("expected phone lookup to resolve to 9990002@lid, got (%s, %v)", resolved, ok)
 	}
 }

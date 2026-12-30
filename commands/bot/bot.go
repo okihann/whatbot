@@ -62,7 +62,8 @@ func init() {
 		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Usage: ".testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Execute: cmdTestButtons},
 		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu with rich-fix (HTML/HTML2/Table/A2UI). Usage: .testmenu [html|html2|table|a2ui|all]", Usage: ".testmenu [html|html2|table|a2ui|all]", Execute: cmdTestMenu},
 		{Name: "testsreact", Aliases: []string{"sreact", "stickerreact"}, Category: "owner", OwnerOnly: true, Description: "Test native WhatsApp sticker reactions (STICKER_ANNOTATION). Reply to a message or sticker. Usage: .testsreact [label|set]", Usage: ".testsreact [label|set]", Execute: cmdTestStickerReact},
-		{Name: "tesper", Aliases: []string{"testper", "testmention", "permention"}, Category: "owner", OwnerOnly: true, GroupOnly: true, Description: "Test per-viewer dynamic group mentions (each member sees their own tag). Usage: .tesper [Halo @user]", Usage: ".tesper [Halo @user]", Execute: cmdTestPerViewerMention},
+		{Name: "tesper", Aliases: []string{"tasper", "testper", "testmention", "permention"}, Category: "owner", OwnerOnly: true, GroupOnly: true, Description: "Test per-viewer dynamic group mentions (each member sees their own tag). Usage: .tesper [Halo @user]", Usage: ".tesper [Halo @user]", Execute: cmdTestPerViewerMention},
+		{Name: "pm", Aliases: []string{"whisper", "bisik"}, Category: "general", GroupOnly: true, Description: "Send a private whisper inside a group that only one member can read (others see '...'). Usage: .pm <number|@tag> | <message> (or reply with .pm <message>)", Usage: ".pm <number|@tag> | <message>", Execute: cmdGroupWhisper},
 		{Name: "ram", Aliases: []string{"freeram", "gc", "memclean"}, Category: "owner", OwnerOnly: true, Description: "Inspect RAM/RSS usage or run immediate memory cleanup. Usage: .ram [status|clean]", Usage: ".ram [status|clean]", Execute: cmdRAM},
 	}
 	for _, c := range cmds {
@@ -1203,3 +1204,52 @@ func cmdTestPerViewerMention(client *whatsmeow.Client, msg *events.Message, args
 	}
 }
 
+
+func cmdGroupWhisper(client *whatsmeow.Client, msg *events.Message, args []string) {
+	if !msg.Info.IsGroup {
+		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "err.group_only"))
+		return
+	}
+
+	raw := strings.TrimSpace(strings.Join(args, " "))
+	var targetInput, secretText string
+
+	if idx := strings.Index(raw, "|"); idx >= 0 {
+		targetInput = strings.TrimSpace(raw[:idx])
+		secretText = strings.TrimSpace(raw[idx+1:])
+	} else {
+		// Support replying to a member with ".pm <secret>" or mentioning ".pm @user <secret>".
+		ctxInfo := utils.ExtractContextInfo(msg.Message)
+		if ctxInfo != nil && len(ctxInfo.GetMentionedJID()) > 0 {
+			targetInput = ctxInfo.GetMentionedJID()[0]
+			parts := strings.SplitN(raw, " ", 2)
+			if len(parts) == 2 {
+				secretText = strings.TrimSpace(parts[1])
+			}
+		} else if ctxInfo != nil && strings.TrimSpace(ctxInfo.GetParticipant()) != "" {
+			targetInput = strings.TrimSpace(ctxInfo.GetParticipant())
+			secretText = raw
+		}
+	}
+
+	if targetInput == "" || secretText == "" {
+		utils.SendReply(client, msg.Info.Chat, "🤫 *Group Private Whisper (`.pm`)*\nUsage:\n• `.pm 628123456789 | secret message`\n• `.pm @member | secret message`\n• Reply to someone's message with `.pm secret message`\n\n_Only the target sees the secret text; everyone else in the group sees `...`._")
+		return
+	}
+
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "⏳"))
+
+	_, _, err := utils.SendGroupPrivateWhisper(ctx, client, msg.Info.Chat, targetInput, secretText, "...")
+	if err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Group whisper failed: %v", err))
+		return
+	}
+	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "✅"))
+}

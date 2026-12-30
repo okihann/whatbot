@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,10 +13,14 @@ import (
 
 	"bot/assets"
 
+	"go.mau.fi/libsignal/groups"
+	"go.mau.fi/libsignal/groups/state/record"
+	"go.mau.fi/libsignal/protocol"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	wmStore "go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
@@ -186,9 +191,68 @@ func BuildPerViewerMentionMessage(template string, targetJID waTypes.JID) *waE2E
 	}
 }
 
-// SendPerViewerGroupMention bypasses shared group SenderKey encryption and sends
-// a single group <message> stanza containing per-participant pairwise-encrypted
-// payloads so each group member sees their own self-mention pill ("beda hp beda tag").
+type ephemeralSenderKeyStore struct {
+	keys map[string]*record.SenderKey
+}
+
+func (s *ephemeralSenderKeyStore) StoreSenderKey(_ context.Context, name *protocol.SenderKeyName, keyRecord *record.SenderKey) error {
+	if s.keys == nil {
+		s.keys = make(map[string]*record.SenderKey)
+	}
+	s.keys[name.GroupID()+":"+name.Sender().String()] = keyRecord
+	return nil
+}
+
+func (s *ephemeralSenderKeyStore) LoadSenderKey(_ context.Context, name *protocol.SenderKeyName) (*record.SenderKey, error) {
+	if rec, ok := s.keys[name.GroupID()+":"+name.Sender().String()]; ok && rec != nil {
+		return rec, nil
+	}
+	return record.NewSenderKey(wmStore.SignalProtobufSerializer.SenderKeyRecord, wmStore.SignalProtobufSerializer.SenderKeyState), nil
+}
+
+func padSignalPlaintext(plaintext []byte) []byte {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	padLen := int(b[0] & 0x0f)
+	if padLen == 0 {
+		padLen = 0x0f
+	}
+	out := make([]byte, len(plaintext)+padLen)
+	copy(out, plaintext)
+	for i := len(plaintext); i < len(out); i++ {
+		out[i] = byte(padLen)
+	}
+	return out
+}
+
+func encryptEphemeralGroupSKMsg(ctx context.Context, groupJID, senderJID waTypes.JID, fallbackText string) ([]byte, error) {
+	if strings.TrimSpace(fallbackText) == "" {
+		fallbackText = "..."
+	}
+	fallbackPlain, err := proto.Marshal(&waE2E.Message{
+		Conversation: proto.String(fallbackText),
+	})
+	if err != nil {
+		return nil, err
+	}
+	ephStore := &ephemeralSenderKeyStore{}
+	builder := groups.NewGroupSessionBuilder(ephStore, wmStore.SignalProtobufSerializer)
+	skName := protocol.NewSenderKeyName(groupJID.ToNonAD().String(), senderJID.SignalAddress())
+	if _, err := builder.Create(ctx, skName); err != nil {
+		return nil, err
+	}
+	cipher := groups.NewGroupCipher(builder, skName, ephStore)
+	enc, err := cipher.Encrypt(ctx, padSignalPlaintext(fallbackPlain))
+	if err != nil {
+		return nil, err
+	}
+	return enc.SignedSerialize(), nil
+}
+
+// SendPerViewerGroupMention sends a schema-valid group <message> stanza with
+// per-participant pairwise-encrypted payloads inside <participants> plus an
+// ephemeral <enc v="2" type="skmsg"> so WhatsApp's server accepts the stanza
+// without error 479 and each member sees their own self-mention pill.
 func SendPerViewerGroupMention(
 	ctx context.Context,
 	client *whatsmeow.Client,
@@ -220,76 +284,88 @@ func SendPerViewerGroupMention(
 		mentionJID waTypes.JID
 	}
 
+	var allParticipantJIDs []waTypes.JID
 	var members []memberTarget
 	seenUser := make(map[string]bool, len(gi.Participants))
 	for _, p := range gi.Participants {
-		if len(members) >= maxMembers {
-			break
-		}
-		target := p.JID.ToNonAD()
-		if useLID && !p.LID.IsEmpty() {
-			target = p.LID.ToNonAD()
+		var target waTypes.JID
+		if useLID {
+			if !p.LID.IsEmpty() {
+				target = p.LID.ToNonAD()
+			} else if p.JID.Server == waTypes.HiddenUserServer {
+				target = p.JID.ToNonAD()
+			}
+		} else {
+			if !p.PhoneNumber.IsEmpty() {
+				target = p.PhoneNumber.ToNonAD()
+			} else if p.JID.Server == waTypes.DefaultUserServer {
+				target = p.JID.ToNonAD()
+			}
 		}
 		if target.IsEmpty() || seenUser[target.String()] {
 			continue
 		}
 		seenUser[target.String()] = true
-		members = append(members, memberTarget{
-			targetJID:  target,
-			mentionJID: target,
-		})
+		allParticipantJIDs = append(allParticipantJIDs, target)
+		if len(members) < maxMembers {
+			members = append(members, memberTarget{
+				targetJID:  target,
+				mentionJID: target,
+			})
+		}
 	}
 	if len(members) == 0 {
-		return whatsmeow.SendResponse{}, 0, fmt.Errorf("no valid group participants found")
+		return whatsmeow.SendResponse{}, 0, fmt.Errorf("no valid group participants found for addressing mode %s", gi.AddressingMode)
 	}
 
-	queryJIDs := make([]waTypes.JID, 0, len(members))
-	for _, m := range members {
-		queryJIDs = append(queryJIDs, m.targetJID)
-	}
-
-	allRawDevices, err := client.GetUserDevices(ctx, queryJIDs)
+	allRawDevices, err := client.GetUserDevices(ctx, allParticipantJIDs)
 	if err != nil {
 		return whatsmeow.SendResponse{}, 0, fmt.Errorf("get member devices: %w", err)
 	}
 
+	var cleanAllDevices []waTypes.JID
 	devicesByUser := make(map[string][]waTypes.JID, len(members))
 	for _, d := range allRawDevices {
 		if isHostedStatusDevice(d) {
 			continue
 		}
+		// Never mix PN and LID devices in one group stanza (causes server error 479).
+		if useLID && d.Server != waTypes.HiddenUserServer {
+			continue
+		}
+		if !useLID && d.Server != waTypes.DefaultUserServer {
+			continue
+		}
+		cleanAllDevices = append(cleanAllDevices, d)
 		key := d.ToNonAD().String()
 		devicesByUser[key] = append(devicesByUser[key], d)
 	}
+	if len(cleanAllDevices) == 0 {
+		return whatsmeow.SendResponse{}, 0, fmt.Errorf("no addressable member devices returned by WhatsApp")
+	}
 
 	internals := client.DangerousInternals()
-	ownID := internals.GetOwnID()
-	ownLID := internals.GetOwnLID()
+	ownSender := internals.GetOwnID()
+	if useLID {
+		if lid := internals.GetOwnLID(); !lid.IsEmpty() {
+			ownSender = lid
+		}
+	}
+
 	msgID := client.GenerateMessageID()
+	skCiphertext, err := encryptEphemeralGroupSKMsg(ctx, groupJID, ownSender, "...")
+	if err != nil {
+		return whatsmeow.SendResponse{}, 0, fmt.Errorf("encrypt ephemeral skmsg: %w", err)
+	}
+
 	var participantNodes []waBinary.Node
-	var allEncryptedDevices []waTypes.JID
 	includeIdentity := false
 	personalizedCount := 0
 
 	for _, m := range members {
 		devs := devicesByUser[m.targetJID.String()]
 		if len(devs) == 0 {
-			// Fallback to primary device 0 if usync omitted it.
-			devs = []waTypes.JID{{User: m.targetJID.User, Device: 0, Server: m.targetJID.Server}}
-		}
-		isSelf := (ownID.User != "" && m.targetJID.User == ownID.User) ||
-			(ownLID.User != "" && m.targetJID.User == ownLID.User)
-		if isSelf {
-			hasPrimary := false
-			for _, d := range devs {
-				if d.Device == 0 {
-					hasPrimary = true
-					break
-				}
-			}
-			if !hasPrimary {
-				devs = append(devs, waTypes.JID{User: m.targetJID.User, Device: 0, Server: m.targetJID.Server})
-			}
+			continue
 		}
 
 		personalMsg := BuildPerViewerMentionMessage(template, m.mentionJID)
@@ -306,7 +382,6 @@ func SendPerViewerGroupMention(
 			includeIdentity = true
 		}
 		participantNodes = append(participantNodes, nodes...)
-		allEncryptedDevices = append(allEncryptedDevices, devs...)
 		personalizedCount++
 	}
 
@@ -318,10 +393,12 @@ func SendPerViewerGroupMention(
 		"id":    msgID,
 		"type":  "text",
 		"to":    groupJID.ToNonAD(),
-		"phash": statusParticipantListHashV2(allEncryptedDevices),
+		"phash": statusParticipantListHashV2(cleanAllDevices),
 	}
 	if useLID {
 		attrs["addressing_mode"] = string(waTypes.AddressingModeLID)
+	} else {
+		attrs["addressing_mode"] = string(waTypes.AddressingModePN)
 	}
 
 	content := []waBinary.Node{{
@@ -331,6 +408,16 @@ func SendPerViewerGroupMention(
 	if includeIdentity {
 		content = append(content, internals.MakeDeviceIdentityNode())
 	}
+	// WhatsApp's group message validator requires an <enc type="skmsg"> child
+	// alongside <participants>; omitting it triggers server error 479.
+	content = append(content, waBinary.Node{
+		Tag:     "enc",
+		Content: skCiphertext,
+		Attrs: waBinary.Attrs{
+			"v":    "2",
+			"type": "skmsg",
+		},
+	})
 
 	stanza := waBinary.Node{
 		Tag:     "message",
@@ -365,4 +452,304 @@ func SendPerViewerGroupMention(
 		return resp, personalizedCount, fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, errCode)
 	}
 	return resp, personalizedCount, nil
+}
+
+// BuildGroupWhisperMessage builds the personalized "@<target> <secret>" message
+// delivered exclusively to the target's devices in SendGroupPrivateWhisper.
+func BuildGroupWhisperMessage(targetJID waTypes.JID, secretText string) *waE2E.Message {
+	clean := targetJID.ToNonAD()
+	mentionToken := "@" + clean.User
+	body := strings.TrimSpace(secretText)
+	if body == "" {
+		body = "..."
+	}
+	if !strings.Contains(body, mentionToken) {
+		body = mentionToken + " " + body
+	}
+	return &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(body),
+			ContextInfo: &waE2E.ContextInfo{
+				MentionedJID: []string{clean.String()},
+			},
+		},
+	}
+}
+
+// resolveGroupParticipantTarget matches targetInput (phone digits, LID digits,
+// or full JID) against gi.Participants and returns the participant's uniform
+// address matching gi.AddressingMode (LID or PN).
+func resolveGroupParticipantTarget(gi *waTypes.GroupInfo, targetInput string, useLID bool) (waTypes.JID, bool) {
+	if gi == nil {
+		return waTypes.EmptyJID, false
+	}
+	raw := strings.TrimSpace(targetInput)
+	raw = strings.TrimPrefix(raw, "@")
+	if raw == "" {
+		return waTypes.EmptyJID, false
+	}
+	digits := NormalizeTarget(raw)
+	parsedJID, parseErr := waTypes.ParseJID(raw)
+	parsedUser := ""
+	if parseErr == nil {
+		parsedUser = parsedJID.ToNonAD().User
+	}
+
+	matches := func(p waTypes.GroupParticipant) bool {
+		candidates := []string{
+			p.JID.ToNonAD().User,
+			p.PhoneNumber.ToNonAD().User,
+			p.LID.ToNonAD().User,
+		}
+		for _, c := range candidates {
+			if c == "" {
+				continue
+			}
+			if c == raw || (digits != "" && c == digits) || (parsedUser != "" && c == parsedUser) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, p := range gi.Participants {
+		if !matches(p) {
+			continue
+		}
+		if useLID {
+			if !p.LID.IsEmpty() {
+				return p.LID.ToNonAD(), true
+			}
+			if p.JID.Server == waTypes.HiddenUserServer {
+				return p.JID.ToNonAD(), true
+			}
+		} else {
+			if !p.PhoneNumber.IsEmpty() {
+				return p.PhoneNumber.ToNonAD(), true
+			}
+			if p.JID.Server == waTypes.DefaultUserServer {
+				return p.JID.ToNonAD(), true
+			}
+		}
+	}
+	return waTypes.EmptyJID, false
+}
+
+// SendGroupPrivateWhisper sends a single group <message> stanza where non-target
+// members decrypt the shared SenderKey fallback ("...") while only targetInput's
+// devices decrypt the private pairwise-encrypted message ("@target <secretText>").
+func SendGroupPrivateWhisper(
+	ctx context.Context,
+	client *whatsmeow.Client,
+	groupJID waTypes.JID,
+	targetInput string,
+	secretText string,
+	fallbackText string,
+) (whatsmeow.SendResponse, waTypes.JID, error) {
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return whatsmeow.SendResponse{}, waTypes.EmptyJID, fmt.Errorf("client not logged in")
+	}
+	if groupJID.Server != waTypes.GroupServer {
+		return whatsmeow.SendResponse{}, waTypes.EmptyJID, fmt.Errorf("private group whisper only works in groups")
+	}
+	if strings.TrimSpace(secretText) == "" {
+		return whatsmeow.SendResponse{}, waTypes.EmptyJID, fmt.Errorf("whisper message text is empty")
+	}
+	if strings.TrimSpace(fallbackText) == "" {
+		fallbackText = "..."
+	}
+
+	gi, err := client.GetGroupInfo(ctx, groupJID)
+	if err != nil || gi == nil {
+		return whatsmeow.SendResponse{}, waTypes.EmptyJID, fmt.Errorf("get group info: %w", err)
+	}
+	useLID := gi.AddressingMode == waTypes.AddressingModeLID
+
+	targetJID, ok := resolveGroupParticipantTarget(gi, targetInput, useLID)
+	if !ok {
+		return whatsmeow.SendResponse{}, waTypes.EmptyJID, fmt.Errorf("target %q is not a member of this group", targetInput)
+	}
+
+	var allParticipantJIDs []waTypes.JID
+	seenUser := make(map[string]bool, len(gi.Participants))
+	for _, p := range gi.Participants {
+		var addr waTypes.JID
+		if useLID {
+			if !p.LID.IsEmpty() {
+				addr = p.LID.ToNonAD()
+			} else if p.JID.Server == waTypes.HiddenUserServer {
+				addr = p.JID.ToNonAD()
+			}
+		} else {
+			if !p.PhoneNumber.IsEmpty() {
+				addr = p.PhoneNumber.ToNonAD()
+			} else if p.JID.Server == waTypes.DefaultUserServer {
+				addr = p.JID.ToNonAD()
+			}
+		}
+		if addr.IsEmpty() || seenUser[addr.String()] {
+			continue
+		}
+		seenUser[addr.String()] = true
+		allParticipantJIDs = append(allParticipantJIDs, addr)
+	}
+
+	allRawDevices, err := client.GetUserDevices(ctx, allParticipantJIDs)
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("get member devices: %w", err)
+	}
+
+	var cleanAllDevices []waTypes.JID
+	var targetDevices []waTypes.JID
+	var otherDevices []waTypes.JID
+	for _, d := range allRawDevices {
+		if isHostedStatusDevice(d) {
+			continue
+		}
+		if useLID && d.Server != waTypes.HiddenUserServer {
+			continue
+		}
+		if !useLID && d.Server != waTypes.DefaultUserServer {
+			continue
+		}
+		cleanAllDevices = append(cleanAllDevices, d)
+		if d.ToNonAD().String() == targetJID.String() {
+			targetDevices = append(targetDevices, d)
+		} else {
+			otherDevices = append(otherDevices, d)
+		}
+	}
+	if len(targetDevices) == 0 {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("no addressable devices found for target")
+	}
+
+	internals := client.DangerousInternals()
+	ownSender := internals.GetOwnID()
+	if useLID {
+		if lid := internals.GetOwnLID(); !lid.IsEmpty() {
+			ownSender = lid
+		}
+	}
+
+	// Encrypt the shared fallback ("...") with the group's real SenderKey so
+	// non-targets decrypt "..." cleanly and future group messages stay in sync.
+	fallbackPlain, err := proto.Marshal(&waE2E.Message{
+		Conversation: proto.String(fallbackText),
+	})
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("marshal fallback: %w", err)
+	}
+	builder := groups.NewGroupSessionBuilder(client.Store, wmStore.SignalProtobufSerializer)
+	skName := protocol.NewSenderKeyName(groupJID.ToNonAD().String(), ownSender.SignalAddress())
+	skdm, err := builder.Create(ctx, skName)
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("create sender key: %w", err)
+	}
+	skdmPlain, err := proto.Marshal(&waE2E.Message{
+		SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{
+			GroupID:                             proto.String(groupJID.ToNonAD().String()),
+			AxolotlSenderKeyDistributionMessage: skdm.Serialize(),
+		},
+	})
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("marshal skdm: %w", err)
+	}
+	cipher := groups.NewGroupCipher(builder, skName, client.Store)
+	skEnc, err := cipher.Encrypt(ctx, padSignalPlaintext(fallbackPlain))
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("encrypt group skmsg: %w", err)
+	}
+	skCiphertext := skEnc.SignedSerialize()
+
+	secretPlain, err := proto.Marshal(BuildGroupWhisperMessage(targetJID, secretText))
+	if err != nil {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("marshal whisper: %w", err)
+	}
+
+	msgID := client.GenerateMessageID()
+	var participantNodes []waBinary.Node
+	includeIdentity := false
+
+	// 1. Target devices get the private whisper text directly in <enc type="msg">.
+	tNodes, tIncID, err := internals.EncryptMessageForDevices(ctx, targetDevices, msgID, secretPlain, nil, waBinary.Attrs{})
+	if err != nil || len(tNodes) == 0 {
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("encrypt whisper for target: %w", err)
+	}
+	if tIncID {
+		includeIdentity = true
+	}
+	participantNodes = append(participantNodes, tNodes...)
+
+	// 2. Non-target devices receive normal SKDM so they decrypt "..." from skmsg.
+	if len(otherDevices) > 0 {
+		oNodes, oIncID, oErr := internals.EncryptMessageForDevices(ctx, otherDevices, msgID, skdmPlain, nil, waBinary.Attrs{})
+		if oErr == nil && len(oNodes) > 0 {
+			participantNodes = append(participantNodes, oNodes...)
+			if oIncID {
+				includeIdentity = true
+			}
+		}
+	}
+
+	attrs := waBinary.Attrs{
+		"id":    msgID,
+		"type":  "text",
+		"to":    groupJID.ToNonAD(),
+		"phash": statusParticipantListHashV2(cleanAllDevices),
+	}
+	if useLID {
+		attrs["addressing_mode"] = string(waTypes.AddressingModeLID)
+	} else {
+		attrs["addressing_mode"] = string(waTypes.AddressingModePN)
+	}
+
+	content := []waBinary.Node{{
+		Tag:     "participants",
+		Content: participantNodes,
+	}}
+	if includeIdentity {
+		content = append(content, internals.MakeDeviceIdentityNode())
+	}
+	content = append(content, waBinary.Node{
+		Tag:     "enc",
+		Content: skCiphertext,
+		Attrs: waBinary.Attrs{
+			"v":    "2",
+			"type": "skmsg",
+		},
+	})
+
+	stanza := waBinary.Node{
+		Tag:     "message",
+		Attrs:   attrs,
+		Content: content,
+	}
+
+	respChan := internals.WaitResponse(msgID)
+	if _, err := internals.SendNodeAndGetData(ctx, stanza); err != nil {
+		internals.CancelResponse(msgID, respChan)
+		return whatsmeow.SendResponse{}, targetJID, fmt.Errorf("send whisper stanza: %w", err)
+	}
+
+	var respNode *waBinary.Node
+	select {
+	case respNode = <-respChan:
+	case <-time.After(30 * time.Second):
+		internals.CancelResponse(msgID, respChan)
+		return whatsmeow.SendResponse{}, targetJID, whatsmeow.ErrMessageTimedOut
+	case <-ctx.Done():
+		internals.CancelResponse(msgID, respChan)
+		return whatsmeow.SendResponse{}, targetJID, ctx.Err()
+	}
+
+	ag := respNode.AttrGetter()
+	resp := whatsmeow.SendResponse{
+		ID:        msgID,
+		Timestamp: ag.UnixTime("t"),
+		ServerID:  waTypes.MessageServerID(ag.OptionalInt("server_id")),
+	}
+	if errCode := ag.Int("error"); errCode != 0 {
+		return resp, targetJID, fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, errCode)
+	}
+	return resp, targetJID, nil
 }
