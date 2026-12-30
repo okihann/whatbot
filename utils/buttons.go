@@ -352,6 +352,96 @@ func SendInteractiveQuickReplies(client *whatsmeow.Client, jid waTypes.JID, titl
 	return SendInteractiveButtons(client, jid, title, body, footer, items, opts)
 }
 
+// SendQuickButtonsOrText sends a NativeFlow quick-reply interactive card and
+// transparently falls back to a regular text reply if sending fails.
+func SendQuickButtonsOrText(client *whatsmeow.Client, jid waTypes.JID, title, body, footer string, buttons []QuickReply) (whatsmeow.SendResponse, error) {
+	if len(buttons) > 0 {
+		if resp, err := SendInteractiveQuickReplies(client, jid, title, body, footer, buttons, InteractiveOptions{}); err == nil {
+			return resp, nil
+		}
+	}
+	fallback := body
+	if strings.TrimSpace(title) != "" && !strings.HasPrefix(strings.TrimSpace(body), strings.TrimSpace(title)) {
+		fallback = "*" + strings.TrimSpace(title) + "*\n\n" + body
+	}
+	return SendReply(client, jid, strings.TrimSpace(fallback))
+}
+
+// SendInteractiveButtonsOrText sends a NativeFlow card with mixed button types
+// (e.g. quick_reply + cta_url) and falls back to plain text on error.
+func SendInteractiveButtonsOrText(client *whatsmeow.Client, jid waTypes.JID, title, body, footer string, buttons []InteractiveButton) (whatsmeow.SendResponse, error) {
+	if len(buttons) > 0 {
+		if resp, err := SendInteractiveButtons(client, jid, title, body, footer, buttons, InteractiveOptions{}); err == nil {
+			return resp, nil
+		}
+	}
+	fallback := body
+	if strings.TrimSpace(title) != "" && !strings.HasPrefix(strings.TrimSpace(body), strings.TrimSpace(title)) {
+		fallback = "*" + strings.TrimSpace(title) + "*\n\n" + body
+	}
+	return SendReply(client, jid, strings.TrimSpace(fallback))
+}
+
+// SendImageQuickButtonsOrImage uploads imgBytes and sends an interactive card
+// with an image header and NativeFlow quick-reply buttons, falling back to a
+// normal SendImageData message if sending the interactive card fails.
+func SendImageQuickButtonsOrImage(
+	ctx context.Context,
+	client *whatsmeow.Client,
+	jid waTypes.JID,
+	imgBytes []byte,
+	mime, title, caption, footer string,
+	buttons []QuickReply,
+) (whatsmeow.SendResponse, error) {
+	if len(buttons) == 0 || len(imgBytes) == 0 {
+		return SendImageData(ctx, client, jid, imgBytes, mime, caption)
+	}
+	uploaded, err := client.Upload(ctx, imgBytes, whatsmeow.MediaImage)
+	if err != nil {
+		return SendImageData(ctx, client, jid, imgBytes, mime, caption)
+	}
+	if strings.TrimSpace(mime) == "" {
+		mime = "image/jpeg"
+	}
+
+	items := make([]InteractiveButton, 0, len(buttons))
+	for _, b := range buttons {
+		items = append(items, InteractiveButton{
+			Name:        "quick_reply",
+			DisplayText: b.Text,
+			ID:          b.ID,
+		})
+	}
+	msg, nodes, buildErr := BuildInteractiveMessage(title, caption, footer, items, InteractiveOptions{})
+	if buildErr != nil {
+		return SendImageData(ctx, client, jid, imgBytes, mime, caption)
+	}
+	imgMsg := &waE2E.ImageMessage{
+		URL:           proto.String(uploaded.URL),
+		DirectPath:    proto.String(uploaded.DirectPath),
+		MediaKey:      uploaded.MediaKey,
+		Mimetype:      proto.String(mime),
+		FileSHA256:    uploaded.FileSHA256,
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileLength:    proto.Uint64(uploaded.FileLength),
+	}
+	if im := msg.GetInteractiveMessage(); im != nil {
+		if im.Header == nil {
+			im.Header = &waE2E.InteractiveMessage_Header{}
+		}
+		im.Header.HasMediaAttachment = proto.Bool(true)
+		im.Header.Media = &waE2E.InteractiveMessage_Header_ImageMessage{ImageMessage: imgMsg}
+	}
+
+	resp, sendErr := client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{
+		AdditionalNodes: &nodes,
+	})
+	if sendErr != nil {
+		return SendImageData(ctx, client, jid, imgBytes, mime, caption)
+	}
+	return resp, nil
+}
+
 // RenderButtonsAsText is the fallback listing for clients without button support.
 func RenderButtonsAsText(buttons []QuickReply) string {
 	var b strings.Builder

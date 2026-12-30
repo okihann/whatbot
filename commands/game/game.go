@@ -181,6 +181,40 @@ func recordWin(client *whatsmeow.Client, msg *events.Message, game string, pts i
 	_, _ = store.AddBalance(uid, pts, "Game win: "+game)
 }
 
+var (
+	riddleButtons = []utils.QuickReply{
+		{ID: "hint", Text: "💡 Hint"},
+		{ID: "nyerah", Text: "🏳️ Give Up"},
+	}
+	giveUpButtons = []utils.QuickReply{
+		{ID: "nyerah", Text: "🏳️ Give Up"},
+	}
+	rollButtons = []utils.QuickReply{
+		{ID: "roll", Text: "🎲 Roll Dice"},
+		{ID: "nyerah", Text: "🏳️ Stop"},
+	}
+)
+
+func gridChoiceButtons(taken [9]bool) []utils.QuickReply {
+	var btns []utils.QuickReply
+	for i := 0; i < 9 && len(btns) < 3; i++ {
+		if !taken[i] {
+			n := strconv.Itoa(i + 1)
+			btns = append(btns, utils.QuickReply{ID: n, Text: "🔢 " + n})
+		}
+	}
+	btns = append(btns, utils.QuickReply{ID: "nyerah", Text: "🏳️ Give Up"})
+	return btns
+}
+
+func tttChoiceButtons(board [9]string) []utils.QuickReply {
+	var taken [9]bool
+	for i, c := range board {
+		taken[i] = c != ""
+	}
+	return gridChoiceButtons(taken)
+}
+
 func cmdRiddleGame(kind string, bank []riddle, pts int64) func(*whatsmeow.Client, *events.Message, []string) {
 	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
 		q := bank[rand.Intn(len(bank))]
@@ -191,7 +225,7 @@ func cmdRiddleGame(kind string, bank []riddle, pts int64) func(*whatsmeow.Client
 			Points:    pts,
 			ExpiresAt: time.Now().Add(90 * time.Second),
 		})
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎮 *%s* (+%d pts)\n\n%s\n\n_Reply directly with your answer, `hint`, or `nyerah` (90s)._", handlers.Title(kind), pts, q.Question))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🎮 *%s* (+%d pts)\n\n%s\n\n_Reply directly with your answer, or tap Hint / Give Up (90s)._", handlers.Title(kind), pts, q.Question), "Chat Game", riddleButtons)
 	}
 }
 
@@ -207,7 +241,7 @@ func cmdSusunKata(client *whatsmeow.Client, msg *events.Message, args []string) 
 		Points:    25,
 		ExpiresAt: time.Now().Add(90 * time.Second),
 	})
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🔤 *Susun Kata* (+25 pts)\n\nUnscramble: *%s*\n\n_Reply with the word, `hint`, or `nyerah`._", scrambled))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🔤 *Susun Kata* (+25 pts)\n\nUnscramble: *%s*\n\n_Reply with the word, or tap Hint / Give Up._", scrambled), "Chat Game", riddleButtons)
 }
 
 func cmdSambungKata(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -221,7 +255,7 @@ func cmdSambungKata(client *whatsmeow.Client, msg *events.Message, args []string
 		ExpiresAt:   time.Now().Add(2 * time.Minute),
 	})
 	lastChar := strings.ToUpper(string(startWord[len(startWord)-1]))
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🔗 *Sambung Kata Started!*\nWord: *%s*\nSend any new word starting with *%s* (type `nyerah` to stop).", strings.ToUpper(startWord), lastChar))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🔗 *Sambung Kata Started!*\nWord: *%s*\nSend any new word starting with *%s*.", strings.ToUpper(startWord), lastChar), "Sambung Kata", giveUpButtons)
 }
 
 func cmdMathGame(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -246,7 +280,7 @@ func cmdMathGame(client *whatsmeow.Client, msg *events.Message, args []string) {
 		Points:    20,
 		ExpiresAt: time.Now().Add(45 * time.Second),
 	})
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🧮 *Quick Math* (+20 pts)\nWhat is *%d %s %d*?\n_Reply with the number (45s)._", a, op, b))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🧮 *Quick Math* (+20 pts)\nWhat is *%d %s %d*?\n_Reply with the number (45s)._", a, op, b), "Quick Math", riddleButtons)
 }
 
 // ScoreWordle compares guess against target and returns emoji squares.
@@ -274,17 +308,18 @@ func cmdWordle(client *whatsmeow.Client, msg *events.Message, args []string) {
 		Points:       40,
 		ExpiresAt:    time.Now().Add(5 * time.Minute),
 	})
-	utils.SendReply(client, msg.Info.Chat, "🟩 *Wordle Started!*\nGuess the 5-letter English word (6 attempts).\nSend any 5-letter word directly, or `nyerah` to reveal.")
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🟩 *Wordle Started!*\nGuess the 5-letter English word (6 attempts).\nSend any 5-letter word directly, or tap Give Up to reveal.", "Wordle", giveUpButtons)
 }
 
 func cmdTebakBom(client *whatsmeow.Client, msg *events.Message, args []string) {
-	startSession(msg, &activeGame{
+	g := &activeGame{
 		Kind:      "tebakbom",
 		BombPos:   rand.Intn(9),
 		Points:    15,
 		ExpiresAt: time.Now().Add(3 * time.Minute),
-	})
-	utils.SendReply(client, msg.Info.Chat, "💣 *Tebak Bom!*\nPick a number *1-9* to open safe tiles without hitting the hidden bomb!\n1️⃣2️⃣3️⃣\n4️⃣5️⃣6️⃣\n7️⃣8️⃣9️⃣")
+	}
+	startSession(msg, g)
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "💣 *Tebak Bom!*\nPick a number *1-9* to open safe tiles without hitting the hidden bomb!\n1️⃣2️⃣3️⃣\n4️⃣5️⃣6️⃣\n7️⃣8️⃣9️⃣", "Tebak Bom", gridChoiceButtons(g.BombOpened))
 }
 
 func renderTTTBoard(b [9]string) string {
@@ -326,7 +361,7 @@ func cmdTicTacToe(client *whatsmeow.Client, msg *events.Message, args []string) 
 		ExpiresAt: time.Now().Add(5 * time.Minute),
 	}
 	startSession(msg, g)
-	utils.SendReply(client, msg.Info.Chat, "❌⭕ *Tic-Tac-Toe vs Bot!*\nYou are *X*. Send a number *1-9* to place your mark:\n"+renderTTTBoard(g.TTTBoard))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "❌⭕ *Tic-Tac-Toe vs Bot!*\nYou are *X*. Send a number *1-9* or tap below:\n"+renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", tttChoiceButtons(g.TTTBoard))
 }
 
 func initChessBoard() [8][8]rune {
@@ -398,7 +433,7 @@ func cmdChess(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	startSession(msg, g)
 	pngBytes := RenderChessBoardPNG(g.ChessBoard)
-	_, _ = utils.SendImageData(context.Background(), client, msg.Info.Chat, pngBytes, "image/png", "♟️ *Chess Started!* (UPPERCASE = White, lowercase = Black)\nWhite to move. Send moves like `e2e4`, or `nyerah` to resign.")
+	_, _ = utils.SendImageQuickButtonsOrImage(context.Background(), client, msg.Info.Chat, pngBytes, "image/png", "♟️ Chess", "♟️ *Chess Started!* (UPPERCASE = White, lowercase = Black)\nWhite to move. Send moves like `e2e4`, or tap Resign.", "Chess", []utils.QuickReply{{ID: "nyerah", Text: "🏳️ Resign"}})
 }
 
 func cmdUlarTangga(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -409,16 +444,20 @@ func cmdUlarTangga(client *whatsmeow.Client, msg *events.Message, args []string)
 		ExpiresAt: time.Now().Add(10 * time.Minute),
 	}
 	startSession(msg, g)
-	utils.SendReply(client, msg.Info.Chat, "🐍🪜 *Ular Tangga (Snakes & Ladders)!*\nFirst to reach tile *30* wins!\nType `roll` to roll the die (or `nyerah` to end).")
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🐍🪜 *Ular Tangga (Snakes & Ladders)!*\nFirst to reach tile *30* wins!\nTap *Roll Dice* or type `roll` to move.", "Ular Tangga", rollButtons)
 }
 
 func cmdRussianRoulette(client *whatsmeow.Client, msg *events.Message, args []string) {
+	btns := []utils.QuickReply{
+		{ID: ".russianroulette", Text: "🔫 Pull Again"},
+		{ID: ".gamestats", Text: "🏆 Stats"},
+	}
 	if rand.Intn(6) == 0 {
-		utils.SendReply(client, msg.Info.Chat, "💥 *BANG!* You hit the chamber! Better luck next time 💀")
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "💥 *BANG!* You hit the chamber! Better luck next time 💀", "Russian Roulette", btns)
 		return
 	}
 	recordWin(client, msg, "russianroulette", 15)
-	utils.SendReply(client, msg.Info.Chat, "🔫 *Click!* You survived! `+15` points & coins.")
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🔫 *Click!* You survived! `+15` points & coins.", "Russian Roulette", btns)
 }
 
 func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
@@ -485,7 +524,7 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("💀 *Out of attempts!* Word was *%s*\n\n%s", g.WordleTarget, strings.Join(g.WordleGuesses, "\n")))
 			return true
 		}
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🟩 *Wordle (%d/6)*\n%s", len(g.WordleGuesses), strings.Join(g.WordleGuesses, "\n")))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🟩 *Wordle (%d/6)*\n%s", len(g.WordleGuesses), strings.Join(g.WordleGuesses, "\n")), "Wordle", giveUpButtons)
 		return true
 
 	case "tebakbom":
@@ -500,7 +539,7 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		}
 		if idx == g.BombPos {
 			endSession(msg)
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("💥 *BOOM!* Tile %d had the bomb! Game over.", n))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("💥 *BOOM!* Tile %d had the bomb! Game over.", n), "Tebak Bom", []utils.QuickReply{{ID: ".tebakbom", Text: "🔄 Play Again"}})
 			return true
 		}
 		g.BombOpened[idx] = true
@@ -520,11 +559,11 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		if opened >= 8 {
 			endSession(msg)
 			recordWin(client, msg, "tebakbom", 40)
-			utils.SendReply(client, msg.Info.Chat, "🎉 *ALL SAFE TILES CLEARED!* (+40 pts)\n"+b.String())
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🎉 *ALL SAFE TILES CLEARED!* (+40 pts)\n"+b.String(), "Tebak Bom", []utils.QuickReply{{ID: ".tebakbom", Text: "🔄 Play Again"}})
 			return true
 		}
 		recordWin(client, msg, "tebakbom", 5)
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Safe! (+5 pts) Pick next (1-9):\n%s", b.String()))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("✅ Safe! (+5 pts) Pick next (1-9):\n%s", b.String()), "Tebak Bom", gridChoiceButtons(g.BombOpened))
 		return true
 
 	case "tictactoe":
@@ -539,11 +578,12 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		g.TTTBoard[n-1] = "X"
 		if w := CheckTTTWinner(g.TTTBoard); w != "" {
 			endSession(msg)
+			again := []utils.QuickReply{{ID: ".tictactoe", Text: "🔄 Play Again"}}
 			if w == "X" {
 				recordWin(client, msg, "tictactoe", g.Points)
-				utils.SendReply(client, msg.Info.Chat, "🎉 *You Win!* (+30 pts)\n"+renderTTTBoard(g.TTTBoard))
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🎉 *You Win!* (+30 pts)\n"+renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", again)
 			} else {
-				utils.SendReply(client, msg.Info.Chat, "🤝 *Draw!*\n"+renderTTTBoard(g.TTTBoard))
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🤝 *Draw!*\n"+renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", again)
 			}
 			return true
 		}
@@ -559,14 +599,15 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		}
 		if w := CheckTTTWinner(g.TTTBoard); w != "" {
 			endSession(msg)
+			again := []utils.QuickReply{{ID: ".tictactoe", Text: "🔄 Play Again"}}
 			if w == "O" {
-				utils.SendReply(client, msg.Info.Chat, "🤖 *Bot Wins!*\n"+renderTTTBoard(g.TTTBoard))
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🤖 *Bot Wins!*\n"+renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", again)
 			} else {
-				utils.SendReply(client, msg.Info.Chat, "🤝 *Draw!*\n"+renderTTTBoard(g.TTTBoard))
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🤝 *Draw!*\n"+renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", again)
 			}
 			return true
 		}
-		utils.SendReply(client, msg.Info.Chat, renderTTTBoard(g.TTTBoard))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderTTTBoard(g.TTTBoard), "Tic-Tac-Toe", tttChoiceButtons(g.TTTBoard))
 		return true
 
 	case "catur":
@@ -591,7 +632,7 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		if captured == 'k' || captured == 'K' {
 			endSession(msg)
 			recordWin(client, msg, "catur", g.Points)
-			_, _ = utils.SendImageData(context.Background(), client, msg.Info.Chat, RenderChessBoardPNG(g.ChessBoard), "image/png", "👑 *Checkmate / King Captured!* (+50 pts)")
+			_, _ = utils.SendImageQuickButtonsOrImage(context.Background(), client, msg.Info.Chat, RenderChessBoardPNG(g.ChessBoard), "image/png", "♟️ Chess", "👑 *Checkmate / King Captured!* (+50 pts)", "Chess", []utils.QuickReply{{ID: ".catur", Text: "🔄 New Match"}})
 			return true
 		}
 		if g.ChessTurn == "w" {
@@ -600,7 +641,7 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 			g.ChessTurn = "w"
 		}
 		nextName := map[string]string{"w": "White", "b": "Black"}[g.ChessTurn]
-		_, _ = utils.SendImageData(context.Background(), client, msg.Info.Chat, RenderChessBoardPNG(g.ChessBoard), "image/png", fmt.Sprintf("♟️ Moved `%s`. Next turn: *%s*.", lower, nextName))
+		_, _ = utils.SendImageQuickButtonsOrImage(context.Background(), client, msg.Info.Chat, RenderChessBoardPNG(g.ChessBoard), "image/png", "♟️ Chess", fmt.Sprintf("♟️ Moved `%s`. Next turn: *%s*.", lower, nextName), "Chess", []utils.QuickReply{{ID: "nyerah", Text: "🏳️ Resign"}})
 		return true
 
 	case "ulartangga":
@@ -627,10 +668,10 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		if pos >= 30 {
 			endSession(msg)
 			recordWin(client, msg, "ulartangga", g.Points)
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎲 *%s* rolled `%d` and reached tile *30*! 🎉 Winner! (+35 pts)", name, roll))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🎲 *%s* rolled `%d` and reached tile *30*! 🎉 Winner! (+35 pts)", name, roll), "Ular Tangga", []utils.QuickReply{{ID: ".ulartangga", Text: "🔄 Play Again"}})
 			return true
 		}
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎲 *%s* rolled `%d` → tile *%d/30*%s", name, roll, pos, note))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("🎲 *%s* rolled `%d` → tile *%d/30*%s", name, roll, pos, note), "Ular Tangga", rollButtons)
 		return true
 
 	case "sambungkata":
@@ -651,7 +692,7 @@ func handleActiveGameReply(client *whatsmeow.Client, msg *events.Message) bool {
 		g.ExpiresAt = time.Now().Add(2 * time.Minute)
 		recordWin(client, msg, "sambungkata", 5)
 		nextChar := strings.ToUpper(string(word[len(word)-1]))
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ *%s* accepted (+5 pts)! Next word must start with *%s*.", strings.ToUpper(word), nextChar))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("✅ *%s* accepted (+5 pts)! Next word must start with *%s*.", strings.ToUpper(word), nextChar), "Sambung Kata", giveUpButtons)
 		return true
 
 	default:

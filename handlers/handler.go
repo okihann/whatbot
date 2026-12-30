@@ -9,8 +9,6 @@ import (
 	"bot/utils"
 	"context"
 	"fmt"
-	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -554,93 +552,6 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 
 	TotalCommandsHandled.Add(1)
 	cmd.Execute(client, msg, args)
-}
-
-// formatDuration formats the uptime into a readable string.
-func formatDuration(d time.Duration) string {
-	d = d.Round(time.Second)
-	days := d / (24 * time.Hour)
-	d -= days * 24 * time.Hour
-	h := d / time.Hour
-	d -= h * time.Hour
-	m := d / time.Minute
-	d -= m * time.Minute
-	s := d / time.Second
-
-	if days > 0 {
-		return fmt.Sprintf("%d days, %02d:%02d:%02d", days, h, m, s)
-	}
-	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
-}
-
-// GenerateHelpMenu constructs the final help message string.
-func GenerateHelpMenu(conf *config.Config, categories map[string][]string, requestedCategory, userName string) (string, []string) {
-	var orderedCategories []string
-
-	if requestedCategory == "" {
-		for name := range categories {
-			orderedCategories = append(orderedCategories, name)
-		}
-		sort.Strings(orderedCategories)
-
-		var menuListBuilder strings.Builder
-		for i, name := range orderedCategories {
-			emoji, ok := categoryEmojis[strings.ToLower(name)]
-			if !ok {
-				emoji = "📁"
-			}
-			menuListBuilder.WriteString(fmt.Sprintf("%d. %s %s Menu\n", i+1, emoji, Title(name)))
-		}
-
-		loc, err := time.LoadLocation("Asia/Jakarta")
-		if err != nil {
-			loc = time.UTC
-		}
-		now := time.Now().In(loc)
-		uptime := formatDuration(time.Since(botStartTime))
-
-		replacer := strings.NewReplacer(
-			"${botName}", conf.Settings.BotName,
-			"${userName}", userName,
-			"${platform}", runtime.GOOS,
-			"${uptime}", uptime,
-			"${date}", now.Format("02/01/2006"),
-			"${time}", now.Format("15:04:05 MST"),
-			"${totalCommands}", fmt.Sprintf("%d", len(PrimaryCommands)),
-			"${readMore}", strings.Repeat("‎", 8192),
-			"${menuList}", strings.TrimSpace(menuListBuilder.String()),
-			"${categoryCount}", fmt.Sprintf("%d", len(orderedCategories)),
-		)
-
-		finalMenu := replacer.Replace(conf.HelpMenuTemplate.MainMenu)
-		return strings.TrimSpace(finalMenu), orderedCategories
-	}
-
-	var builder strings.Builder
-	commands, ok := categories[requestedCategory]
-	if !ok {
-		return fmt.Sprintf("Category '%s' not found.", requestedCategory), nil
-	}
-	sort.Strings(commands)
-
-	emoji, ok := categoryEmojis[strings.ToLower(requestedCategory)]
-	if !ok {
-		emoji = "📁"
-	}
-
-	var commandListBuilder strings.Builder
-	for _, name := range commands {
-		commandListBuilder.WriteString(fmt.Sprintf("│ ◦ %s%s\n", conf.Settings.Prefix, name))
-	}
-
-	replacer := strings.NewReplacer(
-		"${emoji}", emoji,
-		"${categoryName}", Title(requestedCategory),
-		"${commandList}", strings.TrimSuffix(commandListBuilder.String(), "\n"),
-	)
-	categoryMenu := replacer.Replace(conf.HelpMenuTemplate.CategoryMenu)
-	builder.WriteString(categoryMenu)
-	return builder.String(), nil
 }
 
 // isCategoryDisabled checks whether a canonical category is disabled in a group

@@ -138,7 +138,11 @@ func cmdConfess(client *whatsmeow.Client, msg *events.Message, args []string) {
 		targetLang = tu.Lang
 	}
 	dmText := i18n.T(targetLang, "confess.dm_card", cid, alias, body, cid, cid, cid)
-	sent, err := utils.SendReply(client, targetJID, dmText)
+	dmButtons := []utils.QuickReply{
+		{ID: ".stopconfess " + cid, Text: "🔒 Stop"},
+		{ID: ".blockconfess " + cid, Text: "🛡️ Block"},
+	}
+	sent, err := utils.SendQuickButtonsOrText(client, targetJID, "", dmText, "Confess #"+cid, dmButtons)
 	if err != nil {
 		utils.SendReply(client, utils.ResolvePrivateChatJID(client, msg), "❌ Failed to deliver confession DM: "+err.Error())
 		return
@@ -157,7 +161,12 @@ func cmdConfess(client *whatsmeow.Client, msg *events.Message, args []string) {
 
 	// Confirm privately to sender (never leak in group)
 	senderDM := utils.ResolvePrivateChatJID(client, msg)
-	confirmResp, _ := utils.SendReply(client, senderDM, i18n.TMsg(client, msg, "confess.delivered", cid, alias))
+	confirmResp, _ := utils.SendQuickButtonsOrText(
+		client, senderDM, "",
+		i18n.TMsg(client, msg, "confess.delivered", cid, alias),
+		"Confess #"+cid,
+		[]utils.QuickReply{{ID: ".stopconfess " + cid, Text: "🔒 Stop #" + cid}},
+	)
 	if confirmResp.ID != "" {
 		rec.LastSenderMsg = confirmResp.ID
 		_ = store.SaveConfession(rec)
@@ -195,7 +204,11 @@ func relayConfessReply(client *whatsmeow.Client, msg *events.Message, rec *db.Co
 		destLang = du.Lang
 	}
 	destJID := waTypes.NewJID(destPhone, waTypes.DefaultUserServer)
-	sent, err := utils.SendReply(client, destJID, i18n.T(destLang, "confess.reply_dm", rec.ID, senderLabel, replyText, rec.ID))
+	replyButtons := []utils.QuickReply{{ID: ".stopconfess " + rec.ID, Text: "🔒 Stop"}}
+	if !isTargetReplying {
+		replyButtons = append(replyButtons, utils.QuickReply{ID: ".blockconfess " + rec.ID, Text: "🛡️ Block"})
+	}
+	sent, err := utils.SendQuickButtonsOrText(client, destJID, "", i18n.T(destLang, "confess.reply_dm", rec.ID, senderLabel, replyText, rec.ID), "Confess #"+rec.ID, replyButtons)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, "❌ Relay failed: "+err.Error())
 		return

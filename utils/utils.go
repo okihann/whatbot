@@ -76,8 +76,11 @@ func GetTextFromMessage(msg *waE2E.Message) string {
 		return *core.Conversation
 	case core.ExtendedTextMessage != nil && core.ExtendedTextMessage.Text != nil:
 		return *core.ExtendedTextMessage.Text
-	case core.TemplateButtonReplyMessage != nil && core.TemplateButtonReplyMessage.SelectedDisplayText != nil:
-		return *core.TemplateButtonReplyMessage.SelectedDisplayText
+	case core.TemplateButtonReplyMessage != nil:
+		if id := core.TemplateButtonReplyMessage.GetSelectedID(); id != "" {
+			return id
+		}
+		return core.TemplateButtonReplyMessage.GetSelectedDisplayText()
 	case core.ButtonsResponseMessage != nil && core.ButtonsResponseMessage.SelectedButtonID != nil:
 		return *core.ButtonsResponseMessage.SelectedButtonID
 	case core.InteractiveResponseMessage != nil:

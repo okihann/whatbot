@@ -1,0 +1,71 @@
+package utils
+
+import (
+	"strings"
+	"testing"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestBuildStickerReactionMessage(t *testing.T) {
+	parent := &waCommon.MessageKey{
+		RemoteJID:   proto.String("120363000001@g.us"),
+		FromMe:      proto.Bool(false),
+		ID:          proto.String("3EB0TESTMSGID"),
+		Participant: proto.String("628123456789@s.whatsapp.net"),
+	}
+	uploaded := whatsmeow.UploadResponse{
+		URL:           "https://mmg.whatsapp.net/test.webp",
+		DirectPath:    "/v/t62.15575-24/test",
+		MediaKey:      []byte("12345678901234567890123456789012"),
+		FileSHA256:    []byte("sha"),
+		FileEncSHA256: []byte("encsha"),
+		FileLength:    2048,
+	}
+
+	msg, err := BuildStickerReactionMessage(parent, uploaded, false)
+	if err != nil {
+		t.Fatalf("BuildStickerReactionMessage error: %v", err)
+	}
+	assoc := msg.GetMessageContextInfo().GetMessageAssociation()
+	if assoc == nil {
+		t.Fatalf("expected MessageAssociation to be populated")
+	}
+	if assoc.GetAssociationType() != waE2E.MessageAssociation_STICKER_ANNOTATION {
+		t.Fatalf("expected STICKER_ANNOTATION, got %v", assoc.GetAssociationType())
+	}
+	if assoc.GetParentMessageKey().GetID() != "3EB0TESTMSGID" {
+		t.Fatalf("unexpected parent ID: %q", assoc.GetParentMessageKey().GetID())
+	}
+	if msg.GetStickerMessage().GetMimetype() != "image/webp" {
+		t.Fatalf("unexpected sticker mime: %q", msg.GetStickerMessage().GetMimetype())
+	}
+	if len(msg.GetMessageContextInfo().GetMessageSecret()) != 32 {
+		t.Fatalf("expected 32-byte MessageSecret")
+	}
+}
+
+func TestBuildPerViewerMentionMessage(t *testing.T) {
+	alice := waTypes.NewJID("6281110001", waTypes.DefaultUserServer)
+	bob := waTypes.NewJID("9990002", waTypes.HiddenUserServer)
+
+	m1 := BuildPerViewerMentionMessage("Halo @user 🌀", alice)
+	if got := m1.GetExtendedTextMessage().GetText(); got != "Halo @6281110001 🌀" {
+		t.Fatalf("unexpected alice text: %q", got)
+	}
+	if mentions := m1.GetExtendedTextMessage().GetContextInfo().GetMentionedJID(); len(mentions) != 1 || mentions[0] != "6281110001@s.whatsapp.net" {
+		t.Fatalf("unexpected alice mentions: %v", mentions)
+	}
+
+	m2 := BuildPerViewerMentionMessage("Selamat datang", bob)
+	if got := m2.GetExtendedTextMessage().GetText(); !strings.Contains(got, "@9990002") {
+		t.Fatalf("expected fallback appended mention for bob, got %q", got)
+	}
+	if mentions := m2.GetExtendedTextMessage().GetContextInfo().GetMentionedJID(); len(mentions) != 1 || mentions[0] != "9990002@lid" {
+		t.Fatalf("unexpected bob mentions: %v", mentions)
+	}
+}

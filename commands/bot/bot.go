@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"bot/ai"
@@ -20,6 +21,7 @@ import (
 	"bot/utils"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -59,6 +61,8 @@ func init() {
 		{Name: "storage", Aliases: []string{"disk", "cleanup"}, Category: "owner", OwnerOnly: true, Description: "Inspect disk usage or prune cached web media and old DB rows. Usage: .storage [status|clean|purge]", Usage: ".storage [status|clean|purge]", Execute: cmdStorage},
 		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Usage: ".testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Execute: cmdTestButtons},
 		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu with rich-fix (HTML/HTML2/Table/A2UI). Usage: .testmenu [html|html2|table|a2ui|all]", Usage: ".testmenu [html|html2|table|a2ui|all]", Execute: cmdTestMenu},
+		{Name: "testsreact", Aliases: []string{"sreact", "stickerreact"}, Category: "owner", OwnerOnly: true, Description: "Test native WhatsApp sticker reactions (STICKER_ANNOTATION). Reply to a message or sticker. Usage: .testsreact [label|set]", Usage: ".testsreact [label|set]", Execute: cmdTestStickerReact},
+		{Name: "tesper", Aliases: []string{"testper", "testmention", "permention"}, Category: "owner", OwnerOnly: true, GroupOnly: true, Description: "Test per-viewer dynamic group mentions (each member sees their own tag). Usage: .tesper [Halo @user]", Usage: ".tesper [Halo @user]", Execute: cmdTestPerViewerMention},
 		{Name: "ram", Aliases: []string{"freeram", "gc", "memclean"}, Category: "owner", OwnerOnly: true, Description: "Inspect RAM/RSS usage or run immediate memory cleanup. Usage: .ram [status|clean]", Usage: ".ram [status|clean]", Execute: cmdRAM},
 	}
 	for _, c := range cmds {
@@ -944,9 +948,12 @@ func buildLiveRichMenuData(client *whatsmeow.Client, msg *events.Message) utils.
 
 	return utils.RichMenuData{
 		BotName:    botName,
-		Subtitle:   fmt.Sprintf("Prefix %s • %s", prefix, webState),
+		Subtitle:   fmt.Sprintf("%s • %s", i18n.T(lang, "menu.assistant", botName, total), webState),
 		Prefix:     prefix,
-		Footer:     fmt.Sprintf("Use %smenu <category> for classic text menu", prefix),
+		Footer:     fmt.Sprintf("Use %smenu text for classic text menu", prefix),
+		PrevLabel:  i18n.T(lang, "menu.prev"),
+		NextLabel:  i18n.T(lang, "menu.next"),
+		CmdsUnit:   i18n.T(lang, "menu.cmds_unit"),
 		TotalCmds:  total,
 		Categories: cats,
 	}
@@ -1045,3 +1052,154 @@ func cmdRAM(client *whatsmeow.Client, msg *events.Message, args []string) {
 	snap := utils.ReadMemorySnapshot()
 	utils.SendReply(client, msg.Info.Chat, utils.FormatRAMSummary(snap)+"\n\n_Run `.ram clean` or `.freeram` to free memory immediately._")
 }
+
+var (
+	testStickerMu   sync.RWMutex
+	testStickerWebP []byte
+	testStickerAnim bool
+)
+
+func cmdTestStickerReact(client *whatsmeow.Client, msg *events.Message, args []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	arg := strings.TrimSpace(strings.Join(args, " "))
+	ctxInfo := utils.ExtractContextInfo(msg.Message)
+
+	// Determine parent message key to attach the sticker reaction to.
+	targetID := msg.Info.ID
+	targetFromMe := msg.Info.IsFromMe
+	targetParticipant := ""
+	if msg.Info.IsGroup && !targetFromMe {
+		targetParticipant = msg.Info.Sender.ToNonAD().String()
+	}
+
+	var quoted *waE2E.Message
+	if ctxInfo != nil && ctxInfo.GetStanzaID() != "" {
+		targetID = ctxInfo.GetStanzaID()
+		quoted = utils.UnwrapMessage(ctxInfo.GetQuotedMessage())
+		p := strings.TrimSpace(ctxInfo.GetParticipant())
+		ownPN := ""
+		ownLID := ""
+		if client.Store != nil {
+			if client.Store.ID != nil {
+				ownPN = client.Store.ID.ToNonAD().User
+			}
+			if client.Store.LID.User != "" {
+				ownLID = client.Store.LID.ToNonAD().User
+			}
+		}
+		if p != "" {
+			pj, _ := waTypes.ParseJID(p)
+			pUser := pj.ToNonAD().User
+			targetFromMe = (ownPN != "" && pUser == ownPN) || (ownLID != "" && pUser == ownLID)
+			if msg.Info.IsGroup && !targetFromMe {
+				targetParticipant = pj.ToNonAD().String()
+			} else {
+				targetParticipant = ""
+			}
+		} else {
+			targetFromMe = false
+			targetParticipant = ""
+		}
+	}
+
+	// Determine WebP sticker bytes:
+	// 1. Replied sticker -> download & cache it.
+	// 2. Replied image -> convert to WebP & cache it.
+	// 3. Explicit text label (e.g. `.testsreact GG`) -> render badge sticker.
+	// 4. Cached sticker if previously set, else default "OK!" badge sticker.
+	var webpData []byte
+	isAnim := false
+	saveOnly := strings.EqualFold(arg, "set") || strings.EqualFold(arg, "save")
+
+	if quoted != nil && quoted.GetStickerMessage() != nil {
+		data, err := client.Download(ctx, quoted.GetStickerMessage())
+		if err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed to download replied sticker: "+err.Error())
+			return
+		}
+		webpData = data
+		isAnim = quoted.GetStickerMessage().GetIsAnimated()
+		testStickerMu.Lock()
+		testStickerWebP = webpData
+		testStickerAnim = isAnim
+		testStickerMu.Unlock()
+	} else if quoted != nil && quoted.GetImageMessage() != nil {
+		data, err := client.Download(ctx, quoted.GetImageMessage())
+		if err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed to download replied image: "+err.Error())
+			return
+		}
+		converted, err := utils.ConvertImageToWebP(data, true, "NopeBot React", "NopeBot")
+		if err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed to convert image to WebP sticker: "+err.Error())
+			return
+		}
+		webpData = converted
+		testStickerMu.Lock()
+		testStickerWebP = webpData
+		testStickerAnim = false
+		testStickerMu.Unlock()
+	} else if arg != "" && !saveOnly {
+		rendered, err := utils.RenderBadgeStickerWebP(arg)
+		if err != nil {
+			utils.SendReply(client, msg.Info.Chat, "❌ Failed to render test sticker: "+err.Error())
+			return
+		}
+		webpData = rendered
+	} else {
+		testStickerMu.RLock()
+		webpData = testStickerWebP
+		isAnim = testStickerAnim
+		testStickerMu.RUnlock()
+		if len(webpData) == 0 {
+			rendered, err := utils.RenderBadgeStickerWebP("OK!")
+			if err != nil {
+				utils.SendReply(client, msg.Info.Chat, "❌ Failed to render default test sticker: "+err.Error())
+				return
+			}
+			webpData = rendered
+		}
+	}
+
+	parentKey := &waCommon.MessageKey{
+		RemoteJID: proto.String(msg.Info.Chat.ToNonAD().String()),
+		FromMe:    proto.Bool(targetFromMe),
+		ID:        proto.String(targetID),
+	}
+	if targetParticipant != "" {
+		parentKey.Participant = proto.String(targetParticipant)
+	}
+
+	if _, err := utils.SendStickerReaction(ctx, client, msg.Info.Chat, parentKey, webpData, isAnim); err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Sticker reaction failed: %v", err))
+		return
+	}
+	if saveOnly {
+		utils.SendReply(client, msg.Info.Chat, "✅ Sticker saved as default reaction & attached! Now reply to any message with `.testsreact`.")
+	}
+}
+
+func cmdTestPerViewerMention(client *whatsmeow.Client, msg *events.Message, args []string) {
+	if !msg.Info.IsGroup {
+		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "err.group_only"))
+		return
+	}
+	template := strings.TrimSpace(strings.Join(args, " "))
+	if template == "" {
+		template = "Halo @user 🌀"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// React with ✅ on the command message just like the reference bot.
+	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "✅"))
+
+	_, count, err := utils.SendPerViewerGroupMention(ctx, client, msg.Info.Chat, template, utils.DefaultMaxPerViewerMembers)
+	if err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Per-viewer mention test failed (encrypted %d): %v", count, err))
+	}
+}
+

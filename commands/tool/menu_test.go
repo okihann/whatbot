@@ -122,3 +122,21 @@ func TestMenuHidesRequiresWebCommandsWhenWebOff(t *testing.T) {
 		t.Fatalf("expected RequiresWeb command %q to appear in all-commands menu when web is ON", testCmdName)
 	}
 }
+
+func TestLocalizedRichHelpMenu(t *testing.T) {
+	userCats := menuCategories(false)
+	idMenu := buildRichMenuDataLang(i18n.LangID, "NopeBot", ".", userCats)
+	if idMenu.PrevLabel != "▲ Naik" || idMenu.NextLabel != "▼ Turun" {
+		t.Fatalf("unexpected ID nav labels: %q / %q", idMenu.PrevLabel, idMenu.NextLabel)
+	}
+	enMenu := buildRichMenuDataLang(i18n.LangEN, "NopeBot", ".", userCats)
+	if enMenu.PrevLabel != "▲ Prev" || enMenu.NextLabel != "▼ Next" {
+		t.Fatalf("unexpected EN nav labels: %q / %q", enMenu.PrevLabel, enMenu.NextLabel)
+	}
+	if len(idMenu.Categories) == 0 || len(enMenu.Categories) == 0 {
+		t.Fatalf("expected non-empty rich menu categories")
+	}
+	if !strings.Contains(idMenu.Subtitle, "Perintah") || !strings.Contains(enMenu.Subtitle, "Commands") {
+		t.Fatalf("expected localized subtitles, got ID=%q EN=%q", idMenu.Subtitle, enMenu.Subtitle)
+	}
+}

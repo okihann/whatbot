@@ -101,6 +101,14 @@ var catalogs = map[string]map[string]string{
 		"menu.field_usage":    "Penggunaan",
 		"menu.no_desc":        "Deskripsi belum tersedia.",
 		"menu.owner_denied":   "⛔ Akses Ditolak: Kategori Pemilik khusus untuk *Owner Bot*.",
+		"menu.prev":           "▲ Naik",
+		"menu.next":           "▼ Turun",
+		"menu.cmds_unit":      "perintah",
+		"menu.assistant":      "%s Assistant • %d Perintah",
+		"btn.main_menu":       "📋 Menu Utama",
+		"btn.all_cmds":        "📜 Semua Perintah",
+		"btn.switch_lang":     "🌐 Switch to EN",
+		"btn.classic_menu":    "📝 Menu Teks",
 
 		// Confess / Menfess
 		"confess.usage":       "💌 *Penggunaan Confess / Menfess:*\n`.confess <nomor_wa> | <pesan> [| nama_samaran]`\n\nContoh:\n`.confess 628123456789 | Halo, aku udah lama kagum sama kamu! | Pengagum Rahasia`\n\nPerintah lain:\n• `.balasconfess <ID> <balasan>` — Balas secara anonim\n• `.stopconfess <ID>` — Tutup sesi confess\n• `.blockconfess <ID>` — Blokir pengirim secara anonim\n• `.confessmode on|off` — Aktif/matikan penerimaan confess\n• `.confessinbox` — Lihat riwayat confess kamu",
@@ -171,6 +179,14 @@ var catalogs = map[string]map[string]string{
 		"menu.field_usage":    "Usage",
 		"menu.no_desc":        "No description available.",
 		"menu.owner_denied":   "⛔ Access Denied: Owner commands are restricted to the *Bot Owner*.",
+		"menu.prev":           "▲ Prev",
+		"menu.next":           "▼ Next",
+		"menu.cmds_unit":      "cmds",
+		"menu.assistant":      "%s Assistant • %d Commands",
+		"btn.main_menu":       "📋 Main Menu",
+		"btn.all_cmds":        "📜 All Commands",
+		"btn.switch_lang":     "🌐 Ganti ke ID",
+		"btn.classic_menu":    "📝 Text Menu",
 
 		// Confess / Menfess
 		"confess.usage":       "💌 *Anonymous Confess / Menfess Usage:*\n`.confess <phone> | <message> [| alias]`\n\nExample:\n`.confess 628123456789 | Hey, I've admired you for a long time! | Secret Admirer`\n\nOther commands:\n• `.balasconfess <ID> <reply>` — Reply anonymously\n• `.stopconfess <ID>` — Close confession thread\n• `.blockconfess <ID>` — Anonymously block sender\n• `.confessmode on|off` — Enable/disable receiving confessions\n• `.confessinbox` — List your confession threads",

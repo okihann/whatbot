@@ -440,9 +440,18 @@ func SendPinterestPage(client *whatsmeow.Client, chatJID waTypes.JID, sess *sess
 		return
 	}
 
-	caption := fmt.Sprintf("📍 *Pinterest:* %s\n🖼️ *Image:* %d of %d\n\nReply to this message with:\n*+* : Next Image\n*-* : Previous Image\n*y* : Done\n\n_(Closes automatically in 30s)_", sess.Query, sess.Page+1, len(urls))
+	caption := fmt.Sprintf("📍 *Pinterest:* %s\n🖼️ *Image:* %d of %d\n\nTap a button or reply *+* (Next), *-* (Prev), *y* (Done).\n_(Closes automatically in 30s)_", sess.Query, sess.Page+1, len(urls))
 
-	sentMsg, err := utils.SendImageData(ctx, client, chatJID, imageData, contentType, caption)
+	var buttons []utils.QuickReply
+	if sess.Page > 0 {
+		buttons = append(buttons, utils.QuickReply{ID: "-", Text: "⬅️ Prev"})
+	}
+	if sess.Page < len(urls)-1 {
+		buttons = append(buttons, utils.QuickReply{ID: "+", Text: "➡️ Next"})
+	}
+	buttons = append(buttons, utils.QuickReply{ID: "y", Text: "✅ Done"})
+
+	sentMsg, err := utils.SendImageQuickButtonsOrImage(ctx, client, chatJID, imageData, contentType, "📍 Pinterest", caption, "Tap to browse", buttons)
 	if err != nil {
 		session.ReleaseLock(sess.UserID, "pinterest")
 		utils.SendReply(client, chatJID, "❌ Failed to send Pinterest image.")

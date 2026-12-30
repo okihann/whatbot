@@ -757,7 +757,17 @@ func cmdListTimezone(client *whatsmeow.Client, msg *events.Message, args []strin
 func cmdSetLang(client *whatsmeow.Client, msg *events.Message, args []string) {
 	fields := strings.Fields(strings.ToLower(strings.TrimSpace(strings.Join(args, " "))))
 	if len(fields) == 0 || (fields[0] != "id" && fields[0] != "en") {
-		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "lang.usage"))
+		btns := []utils.QuickReply{
+			{ID: ".setlang id", Text: "🇮🇩 Bahasa Indonesia"},
+			{ID: ".setlang en", Text: "🇬🇧 English"},
+		}
+		if msg.Info.IsGroup {
+			btns = append(btns,
+				utils.QuickReply{ID: ".setlang id group", Text: "👥 Group: ID"},
+				utils.QuickReply{ID: ".setlang en group", Text: "👥 Group: EN"},
+			)
+		}
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "🌐 Language / Bahasa", i18n.TMsg(client, msg, "lang.usage"), "NopeBot i18n", btns)
 		return
 	}
 	lang := fields[0]

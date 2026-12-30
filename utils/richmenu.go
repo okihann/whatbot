@@ -64,6 +64,9 @@ type RichMenuData struct {
 	Subtitle   string
 	Prefix     string
 	Footer     string
+	PrevLabel  string
+	NextLabel  string
+	CmdsUnit   string
 	TotalCmds  int
 	Categories []RichMenuCategory
 	BotJID     string
@@ -191,7 +194,7 @@ func BuildRichEditHydrationMessage(chatJID, targetMsgID string, originalMsg *waE
 }
 
 // RenderRichMenuHTML builds a compact, self-contained dark tabbed & paginated HTML
-// menu card suitable for FOAHtmlPrimitiveDemoDONOTUSE (< 64 KiB).
+// menu card modeled after WhatsApp's assistant card layout (< 64 KiB) with i18n labels.
 func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 	if len(menu.Categories) == 0 {
 		return "", fmt.Errorf("rich menu requires at least one category")
@@ -205,12 +208,33 @@ func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 	if prefix == "" {
 		prefix = "."
 	}
+	prevLabel := strings.TrimSpace(menu.PrevLabel)
+	if prevLabel == "" {
+		prevLabel = "▲ Prev"
+	}
+	nextLabel := strings.TrimSpace(menu.NextLabel)
+	if nextLabel == "" {
+		nextLabel = "▼ Next"
+	}
+	cmdsUnit := strings.TrimSpace(menu.CmdsUnit)
+	if cmdsUnit == "" {
+		cmdsUnit = "cmds"
+	}
+	initial := "B"
+	for _, r := range botName {
+		initial = strings.ToUpper(string(r))
+		break
+	}
 
 	type htmlPayload struct {
 		Name   string             `json:"name"`
+		Init   string             `json:"init"`
 		Sub    string             `json:"sub"`
 		Prefix string             `json:"prefix"`
 		Total  int                `json:"total"`
+		Unit   string             `json:"unit"`
+		Prev   string             `json:"prev"`
+		Next   string             `json:"next"`
 		Cats   []RichMenuCategory `json:"cats"`
 	}
 
@@ -220,8 +244,8 @@ func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 		cmds := make([]RichMenuCommand, 0, len(c.Commands))
 		for _, cmd := range c.Commands {
 			d := strings.TrimSpace(cmd.Desc)
-			if len(d) > 72 {
-				d = d[:69] + "..."
+			if len(d) > 68 {
+				d = d[:65] + "..."
 			}
 			cmds = append(cmds, RichMenuCommand{Name: cmd.Name, Desc: d})
 		}
@@ -235,9 +259,13 @@ func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 
 	dataJSON, err := json.Marshal(htmlPayload{
 		Name:   botName,
+		Init:   initial,
 		Sub:    strings.TrimSpace(menu.Subtitle),
 		Prefix: prefix,
 		Total:  menu.TotalCmds,
+		Unit:   cmdsUnit,
+		Prev:   prevLabel,
+		Next:   nextLabel,
 		Cats:   compactCats,
 	})
 	if err != nil {
@@ -246,7 +274,7 @@ func RenderRichMenuHTML(menu RichMenuData) (string, error) {
 	// Prevent closing the script tag if any description contains "</".
 	safeJSON := strings.ReplaceAll(string(dataJSON), "</", `<\/`)
 
-	htmlDoc := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;margin:0;padding:0}body{background:#121b22;color:#e9edef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:12px;font-size:13px}.hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.brand{font-weight:700;font-size:15px;color:#fff}.sub{font-size:11px;color:#8696a0;margin-top:2px}.badge{background:#00a88422;color:#00a884;border:1px solid #00a88455;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600}.tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tab{flex:0 0 auto;background:#1f2c34;color:#aebac1;border:1px solid #2a3942;border-radius:999px;padding:6px 11px;font-size:12px;cursor:pointer;white-space:nowrap}.tab.on{background:#00a884;color:#0b141a;border-color:#00a884;font-weight:700}.bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;color:#8696a0;font-size:11px}.pg{display:flex;align-items:center;gap:6px}.pbtn{background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer}.pbtn:disabled{opacity:.35;cursor:default}.list{display:flex;flex-direction:column;gap:6px;min-height:210px}.row{background:#182229;border:1px solid #233138;border-radius:10px;padding:8px 10px}.cmd{color:#53bdeb;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:12.5px}.desc{color:#9aa8b1;font-size:11.5px;margin-top:2px;line-height:1.3}.ft{display:flex;gap:8px;margin-top:10px}.fbtn{flex:1;background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:10px;padding:8px;font-size:12px;font-weight:600;cursor:pointer}</style></head><body><div class="hd"><div><div class="brand" id="bn"></div><div class="sub" id="sb"></div></div><div class="badge" id="bd"></div></div><div class="tabs" id="tb"></div><div class="bar"><span id="ct"></span><div class="pg"><button class="pbtn" id="pr">‹</button><span id="pi"></span><button class="pbtn" id="nx">›</button></div></div><div class="list" id="ls"></div><div class="ft"><button class="fbtn" id="up">▲ Prev</button><button class="fbtn" id="dn">▼ Next</button></div><script>const D=` + safeJSON + `;const S=7;let ci=0,pg=0;const $=id=>document.getElementById(id);$('bn').textContent=D.name;$('sb').textContent=D.sub||('Prefix '+D.prefix);$('bd').textContent=D.total+' cmds';function R(){const tb=$('tb');tb.textContent='';D.cats.forEach((c,i)=>{const b=document.createElement('button');b.className='tab'+(i===ci?' on':'');b.textContent=(c.e?c.e+' ':'')+c.t;b.onclick=()=>{ci=i;pg=0;R()};tb.appendChild(b)});const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));if(pg>=tot)pg=tot-1;$('ct').textContent=cat.t+' ('+cat.c.length+')';$('pi').textContent=(pg+1)+' / '+tot;$('pr').disabled=$('up').disabled=pg<=0;$('nx').disabled=$('dn').disabled=pg>=tot-1;const ls=$('ls');ls.textContent='';cat.c.slice(pg*S,(pg+1)*S).forEach(x=>{const d=document.createElement('div');d.className='row';const c=document.createElement('div');c.className='cmd';c.textContent=D.prefix+x.n;const s=document.createElement('div');s.className='desc';s.textContent=x.d||'';d.appendChild(c);if(x.d)d.appendChild(s);ls.appendChild(d)})}const go=d=>{const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));const n=pg+d;if(n>=0&&n<tot){pg=n;R()}};$('pr').onclick=$('up').onclick=()=>go(-1);$('nx').onclick=$('dn').onclick=()=>go(1);R();</script></body></html>`
+	htmlDoc := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;margin:0;padding:0}body{background:#111b21;color:#e9edef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:12px;font-size:13px}.card{background:#131c21;border:1px solid #233138;border-radius:14px;overflow:hidden}.hd{display:flex;align-items:center;gap:12px;padding:14px 14px 10px}.av{width:40px;height:40px;border-radius:999px;background:#00d26a;color:#0b141a;font-weight:800;font-size:18px;display:flex;align-items:center;justify-content:center;flex:0 0 auto}.brand{font-weight:700;font-size:16px;color:#fff;line-height:1.2}.sub{font-size:12px;color:#8696a0;margin-top:2px}.tabs{display:flex;gap:4px;overflow-x:auto;padding:0 10px;border-bottom:1px solid #233138;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tab{flex:0 0 auto;background:none;border:none;border-bottom:2px solid transparent;color:#8696a0;padding:10px 10px 9px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}.tab.on{color:#e9edef;border-bottom-color:#00a884}.nav{display:flex;align-items:center;gap:8px;padding:10px 12px 6px}.pbtn{flex:1;background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:10px;padding:9px 0;font-size:13px;font-weight:700;cursor:pointer}.pbtn:disabled{opacity:.35;cursor:default}.pind{flex:1;text-align:center;background:#1f2c34;border:1px solid #2a3942;border-radius:10px;padding:9px 6px;font-size:13px;font-weight:700;color:#e9edef}.list{padding:2px 14px;min-height:240px}.row{padding:9px 2px;border-bottom:1px solid #1f2c34}.row:last-child{border-bottom:none}.cmd{color:#e9edef;font-weight:600;font-size:13.5px;letter-spacing:.1px}.desc{color:#8696a0;font-size:11.5px;margin-top:2px;line-height:1.3}.ft{display:flex;gap:8px;padding:8px 12px 12px}.fbtn{flex:1;background:#1f2c34;color:#e9edef;border:1px solid #2a3942;border-radius:10px;padding:10px 8px;font-size:13px;font-weight:600;cursor:pointer}.fbtn:disabled{opacity:.35;cursor:default}</style></head><body><div class="card"><div class="hd"><div class="av" id="av"></div><div><div class="brand" id="bn"></div><div class="sub" id="sb"></div></div></div><div class="tabs" id="tb"></div><div class="nav"><button class="pbtn" id="pr">◀</button><div class="pind" id="pi"></div><button class="pbtn" id="nx">▶</button></div><div class="list" id="ls"></div><div class="ft"><button class="fbtn" id="up"></button><button class="fbtn" id="dn"></button></div></div><script>const D=` + safeJSON + `;const S=8;let ci=0,pg=0;const $=id=>document.getElementById(id);$('av').textContent=D.init;$('bn').textContent=D.name;$('sb').textContent=D.sub||(D.name+' • '+D.total+' '+D.unit);$('up').textContent=D.prev;$('dn').textContent=D.next;function R(){const tb=$('tb');tb.textContent='';D.cats.forEach((c,i)=>{const b=document.createElement('button');b.className='tab'+(i===ci?' on':'');b.textContent=c.t;b.onclick=()=>{ci=i;pg=0;R()};tb.appendChild(b)});const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));if(pg>=tot)pg=tot-1;$('pi').textContent=(pg+1)+' / '+tot;$('pr').disabled=$('up').disabled=pg<=0;$('nx').disabled=$('dn').disabled=pg>=tot-1;const ls=$('ls');ls.textContent='';cat.c.slice(pg*S,(pg+1)*S).forEach(x=>{const d=document.createElement('div');d.className='row';const c=document.createElement('div');c.className='cmd';c.textContent=D.prefix+x.n;d.appendChild(c);if(x.d){const s=document.createElement('div');s.className='desc';s.textContent=x.d;d.appendChild(s)}ls.appendChild(d)})}const go=d=>{const cat=D.cats[ci]||D.cats[0];const tot=Math.max(1,Math.ceil(cat.c.length/S));const n=pg+d;if(n>=0&&n<tot){pg=n;R()}};$('pr').onclick=$('up').onclick=()=>go(-1);$('nx').onclick=$('dn').onclick=()=>go(1);R();</script></body></html>`
 
 	if len(htmlDoc) > MaxRichHTMLBytes {
 		return "", fmt.Errorf("rendered HTML menu (%d bytes) exceeds 64 KiB cap", len(htmlDoc))

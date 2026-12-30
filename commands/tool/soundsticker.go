@@ -387,7 +387,12 @@ func processSoundStickerStep(
 			utils.SendReply(client, msg.Info.Chat, "❌ Could not convert audio: "+err.Error())
 			return
 		}
-		resp, _ := utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("🎵 *Audio saved (%ds)!*\nNow send a *photo, sticker, GIF, or video* (or reply to one with `/sa`) within 60s.\nType `/sa cancel` to abort.", secs))
+		resp, _ := utils.SendQuickButtonsOrText(
+			client, msg.Info.Chat, "",
+			fmt.Sprintf("🎵 *Audio saved (%ds)!*\nNow send a *photo, sticker, GIF, or video* (or reply to one with `/sa`) within 60s.\nType `/sa cancel` or tap Cancel to abort.", secs),
+			"Sound Sticker",
+			[]utils.QuickReply{{ID: ".sa cancel", Text: "❌ Cancel"}},
+		)
 		setSoundSession(key, &soundStickerSession{
 			WaitingFor:   "visual",
 			Ogg:          oggData,
@@ -407,7 +412,12 @@ func processSoundStickerStep(
 		utils.SendReply(client, msg.Info.Chat, "❌ Could not prepare sticker: "+err.Error())
 		return
 	}
-	resp, _ := utils.SendReply(client, msg.Info.Chat, "🖼️ *Sticker saved!*\nNow send a *voice note or audio* (or reply to one with `/sa`) within 60s to attach sound.\nType `/sa cancel` to abort.")
+	resp, _ := utils.SendQuickButtonsOrText(
+		client, msg.Info.Chat, "",
+		"🖼️ *Sticker saved!*\nNow send a *voice note or audio* (or reply to one with `/sa`) within 60s to attach sound.\nType `/sa cancel` or tap Cancel to abort.",
+		"Sound Sticker",
+		[]utils.QuickReply{{ID: ".sa cancel", Text: "❌ Cancel"}},
+	)
 	setSoundSession(key, &soundStickerSession{
 		WaitingFor:  "audio",
 		WebP:        webpData,

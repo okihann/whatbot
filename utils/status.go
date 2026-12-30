@@ -664,6 +664,8 @@ func EnsureWhatsAppStatusMP4(srcPath, dstPath, mimeType string) bool {
 	if ProbeAudioCodec(srcPath) == "aac" {
 		audioArgs = []string{"-c:a", "copy"}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
 	args := []string{
 		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
 		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
@@ -671,7 +673,7 @@ func EnsureWhatsAppStatusMP4(srcPath, dstPath, mimeType string) bool {
 	}
 	args = append(args, audioArgs...)
 	args = append(args, "-movflags", "+faststart", dstPath)
-	return exec.Command(ffmpegPath, args...).Run() == nil
+	return exec.CommandContext(ctx, ffmpegPath, args...).Run() == nil
 }
 
 // IsVideoDocument returns true when a WhatsApp DocumentMessage carries a video
@@ -685,6 +687,16 @@ func IsVideoDocument(mimeType, fileName string) bool {
 		return true
 	}
 	return false
+}
+
+// IsHTTP413Error reports whether an upload error indicates WhatsApp's CDN
+// rejected the media payload as too large (HTTP 413).
+func IsHTTP413Error(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "413") || strings.Contains(s, "payload too large")
 }
 
 // CompressVideoFast re-encodes a video quickly on low-vCPU hosts (default:
@@ -733,7 +745,10 @@ func CompressVideoFast(srcPath, dstPath string, targetMaxMB int, durationSec uin
 		args = append(args, "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", audioKbps), "-ac", "2")
 	}
 	args = append(args, "-movflags", "+faststart", dstPath)
-	return exec.Command(ffmpegPath, args...).Run() == nil
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	return exec.CommandContext(ctx, ffmpegPath, args...).Run() == nil
 }
 
 // CompressVideoForWhatsApp compresses a video using the fast low-CPU profile.
@@ -742,42 +757,7 @@ func CompressVideoForWhatsApp(srcPath, dstPath string) bool {
 	return CompressVideoFast(srcPath, dstPath, 0, secs, false)
 }
 
-// SplitVideoForStatus transcodes and splits a video file into keyframe-aligned
-// H.264/AAC +faststart MP4 chunks of segmentSeconds each inside outDir.
-func SplitVideoForStatus(srcPath, outDir string, segmentSeconds int) ([]string, error) {
-	seg := ClampStatusSplitSeconds(segmentSeconds)
-	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return nil, fmt.Errorf("create split directory: %w", err)
-	}
-	ffmpegPath, cleanup, err := GetFFmpegPath()
-	if err != nil {
-		return nil, fmt.Errorf("ffmpeg unavailable: %w", err)
-	}
-	defer cleanup()
-
-	preset, _, threads, _ := activeVideoProfile()
-	pattern := filepath.Join(outDir, "part_%03d.mp4")
-	cmd := exec.Command(ffmpegPath,
-		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
-		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-		"-c:v", "libx264", "-preset", preset, "-tune", "fastdecode", "-pix_fmt", "yuv420p",
-		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", seg),
-		"-sc_threshold", "0",
-		"-c:a", "aac", "-b:a", "96k",
-		"-f", "segment",
-		"-segment_time", strconv.Itoa(seg),
-		"-reset_timestamps", "1",
-		"-segment_format_options", "movflags=+faststart",
-		pattern,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if len(msg) > 200 {
-			msg = msg[len(msg)-200:]
-		}
-		return nil, fmt.Errorf("ffmpeg split failed: %w (%s)", err, msg)
-	}
-
+func collectSplitParts(outDir string) ([]string, error) {
 	entries, err := os.ReadDir(outDir)
 	if err != nil {
 		return nil, fmt.Errorf("read split output: %w", err)
@@ -794,11 +774,129 @@ func SplitVideoForStatus(srcPath, outDir string, segmentSeconds int) ([]string, 
 		parts = append(parts, filepath.Join(outDir, e.Name()))
 	}
 	sort.Strings(parts)
+	return parts, nil
+}
+
+func clearSplitParts(outDir string) {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".mp4") {
+			_ = os.Remove(filepath.Join(outDir, e.Name()))
+		}
+	}
+}
+
+// SplitVideoForStatus splits a video file into WhatsApp-compatible H.264/AAC
+// +faststart MP4 chunks of segmentSeconds each inside outDir.
+func SplitVideoForStatus(srcPath, outDir string, segmentSeconds int) ([]string, error) {
+	parts, _, err := SplitVideoForStatusWithMode(srcPath, outDir, segmentSeconds)
+	return parts, err
+}
+
+// SplitVideoForStatusWithMode splits a video into status MP4 chunks inside
+// outDir and reports whether the instant H.264 stream-copy path was used
+// (near-zero CPU, typically 1-3s) instead of full libx264 re-encoding.
+func SplitVideoForStatusWithMode(srcPath, outDir string, segmentSeconds int) ([]string, bool, error) {
+	seg := ClampStatusSplitSeconds(segmentSeconds)
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return nil, false, fmt.Errorf("create split directory: %w", err)
+	}
+	ffmpegPath, cleanup, err := GetFFmpegPath()
+	if err != nil {
+		return nil, false, fmt.Errorf("ffmpeg unavailable: %w", err)
+	}
+	defer cleanup()
+
+	pattern := filepath.Join(outDir, "part_%03d.mp4")
+	videoCodec := ProbeVideoCodec(srcPath)
+	audioCodec := ProbeAudioCodec(srcPath)
+
+	// Fast path: when the source video is already H.264, split with stream-copy
+	// (no video re-encode). On a 0.4 vCPU container this finishes in ~1-3s
+	// instead of 15-30+ minutes.
+	if videoCodec == "h264" {
+		copyArgs := []string{
+			"-y", "-i", srcPath,
+			"-map", "0:v:0", "-map", "0:a?",
+			"-c:v", "copy",
+		}
+		if audioCodec == "" || audioCodec == "aac" {
+			copyArgs = append(copyArgs, "-c:a", "copy")
+		} else {
+			copyArgs = append(copyArgs, "-c:a", "aac", "-b:a", "96k")
+		}
+		copyArgs = append(copyArgs,
+			"-f", "segment",
+			"-segment_time", strconv.Itoa(seg),
+			"-reset_timestamps", "1",
+			"-avoid_negative_ts", "make_zero",
+			"-segment_format_options", "movflags=+faststart",
+			pattern,
+		)
+
+		copyCtx, copyCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		copyErr := exec.CommandContext(copyCtx, ffmpegPath, copyArgs...).Run()
+		copyCancel()
+
+		if copyErr == nil {
+			parts, readErr := collectSplitParts(outDir)
+			if readErr == nil && len(parts) > 0 {
+				if len(parts) > MaxStatusSplitParts {
+					return nil, true, fmt.Errorf("video splits into %d parts (max %d); use a larger chunk duration (e.g. --split=90)", len(parts), MaxStatusSplitParts)
+				}
+				return parts, true, nil
+			}
+		}
+		clearSplitParts(outDir)
+	}
+
+	// Fallback: transcode non-H.264 sources (HEVC/VP9/AV1) using the low-CPU profile.
+	preset, maxH, threads, _ := activeVideoProfile()
+	scaleFilter := fmt.Sprintf("scale=-2:'min(%d,ih)',scale=trunc(iw/2)*2:trunc(ih/2)*2", maxH)
+	audioArgs := []string{"-c:a", "aac", "-b:a", "96k"}
+	if audioCodec == "aac" {
+		audioArgs = []string{"-c:a", "copy"}
+	}
+	args := []string{
+		"-y", "-threads", strconv.Itoa(threads), "-i", srcPath,
+		"-vf", scaleFilter,
+		"-r", "24",
+		"-c:v", "libx264", "-preset", preset, "-tune", "fastdecode", "-pix_fmt", "yuv420p",
+		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", seg),
+		"-sc_threshold", "0",
+	}
+	args = append(args, audioArgs...)
+	args = append(args,
+		"-f", "segment",
+		"-segment_time", strconv.Itoa(seg),
+		"-reset_timestamps", "1",
+		"-segment_format_options", "movflags=+faststart",
+		pattern,
+	)
+
+	encCtx, encCancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer encCancel()
+	cmd := exec.CommandContext(encCtx, ffmpegPath, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[len(msg)-200:]
+		}
+		return nil, false, fmt.Errorf("ffmpeg split failed: %w (%s)", err, msg)
+	}
+
+	parts, err := collectSplitParts(outDir)
+	if err != nil {
+		return nil, false, err
+	}
 	if len(parts) == 0 {
-		return nil, fmt.Errorf("ffmpeg produced no output chunks")
+		return nil, false, fmt.Errorf("ffmpeg produced no output chunks")
 	}
 	if len(parts) > MaxStatusSplitParts {
-		return nil, fmt.Errorf("video splits into %d parts (max %d); use a larger chunk duration (e.g. --split=90)", len(parts), MaxStatusSplitParts)
+		return nil, false, fmt.Errorf("video splits into %d parts (max %d); use a larger chunk duration (e.g. --split=90)", len(parts), MaxStatusSplitParts)
 	}
-	return parts, nil
+	return parts, false, nil
 }

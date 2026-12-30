@@ -134,9 +134,22 @@ func handleRegistrationReply(client *whatsmeow.Client, msg *events.Message) bool
 		utils.SendReply(client, msg.Info.Chat, "❌ "+err.Error())
 		return true
 	}
-	utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "rpg.created", p.Name, p.Age, p.Currency[rpg.Yen]))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", i18n.TMsg(client, msg, "rpg.created", p.Name, p.Age, p.Currency[rpg.Yen]), "Coinsteel RPG", rpgHubButtons)
 	return true
 }
+
+var (
+	rpgHubButtons = []utils.QuickReply{
+		{ID: ".work", Text: "💼 Work"},
+		{ID: ".hunt", Text: "⚔️ Hunt"},
+		{ID: ".dungeon", Text: "🏰 Dungeon"},
+		{ID: ".collect", Text: "📦 Collect"},
+	}
+	rpgWorksiteButtons = []utils.QuickReply{
+		{ID: ".contribute", Text: "⛏️ Contribute"},
+		{ID: ".collect", Text: "📦 Collect"},
+	}
+)
 
 func cmdRPGProfile(client *whatsmeow.Client, msg *events.Message, args []string) {
 	pid := playerIDFor(client, msg)
@@ -217,7 +230,7 @@ func cmdRPGProfile(client *whatsmeow.Client, msg *events.Message, args []string)
 			fmt.Fprintf(&b, "• 🎒 Bag: `%s`\n", strings.Join(inv, "`, `"))
 		}
 	}
-	utils.SendReply(client, msg.Info.Chat, strings.TrimSpace(b.String()))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", strings.TrimSpace(b.String()), "Coinsteel RPG", rpgHubButtons)
 }
 
 func cmdWork(client *whatsmeow.Client, msg *events.Message, args []string) {
@@ -501,7 +514,7 @@ func cmdWorksite(client *whatsmeow.Client, msg *events.Message, args []string) {
 	}
 	pct := float64(b.CurrentLabor) * 100 / float64(max(1, b.RequiredLabor))
 	text := i18n.TMsg(client, msg, "rpg.worksite_card", b.Name, b.Level, progressBar(b.CurrentLabor, b.RequiredLabor), pct, b.CurrentLabor, b.RequiredLabor, p.Energy.Current, p.Energy.Max)
-	sent, err := utils.SendReply(client, msg.Info.Chat, text)
+	sent, err := utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", text, "Coinsteel Worksite", rpgWorksiteButtons)
 	if err != nil {
 		return
 	}
@@ -560,7 +573,7 @@ func applyWorksiteContribution(client *whatsmeow.Client, msg *events.Message, pi
 			delete(worksiteActive, editMsgID)
 			worksiteMu.Unlock()
 		}
-		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "rpg.worksite_done", b.Name, b.Level))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", i18n.TMsg(client, msg, "rpg.worksite_done", b.Name, b.Level), "Coinsteel RPG", rpgHubButtons)
 		return
 	}
 
@@ -576,7 +589,7 @@ func applyWorksiteContribution(client *whatsmeow.Client, msg *events.Message, pi
 			return
 		}
 	}
-	utils.SendReply(client, msg.Info.Chat, updated)
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", updated, "Coinsteel Worksite", rpgWorksiteButtons)
 }
 
 func handleWorksiteReaction(client *whatsmeow.Client, msg *events.Message) bool {

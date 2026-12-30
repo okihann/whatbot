@@ -14,10 +14,8 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"google.golang.org/protobuf/proto"
 )
 
 const inlineVideoMaxBytes = 16 * 1024 * 1024 // 16 MB safe inline video limit; larger sent as Document
@@ -249,11 +247,24 @@ func SendYTPage(client *whatsmeow.Client, chatJID waTypes.JID, sess *session.Int
 	for i := start; i < end; i++ {
 		fmt.Fprintf(&b, "*%d.* %s (%s)\n", (i-start)+1, results[i].Title, formatYTDuration(results[i].Duration))
 	}
-	b.WriteString("\nReply with a number *(1-10)* to download.\nReply with *+* for next page, *-* for previous.\n_(Closes in 30s)_")
+	b.WriteString("\nTap a button or reply *(1-10)* to download, *+* next, *-* prev.\n_(Closes in 30s)_")
 
-	sentMsg, err := client.SendMessage(context.Background(), chatJID, &waE2E.Message{
-		ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(b.String())},
-	})
+	var buttons []utils.QuickReply
+	for i := start; i < end && len(buttons) < 3; i++ {
+		num := (i - start) + 1
+		buttons = append(buttons, utils.QuickReply{
+			ID:   fmt.Sprintf("%d", num),
+			Text: fmt.Sprintf("⬇️ #%d", num),
+		})
+	}
+	if sess.Page > 0 {
+		buttons = append(buttons, utils.QuickReply{ID: "-", Text: "⬅️ Prev"})
+	}
+	if (sess.Page+1)*10 < len(results) {
+		buttons = append(buttons, utils.QuickReply{ID: "+", Text: "➡️ Next"})
+	}
+
+	sentMsg, err := utils.SendQuickButtonsOrText(client, chatJID, "", b.String(), "YouTube • "+formatType, buttons)
 	if err != nil {
 		session.ReleaseLock(sess.UserID, "youtube")
 		return

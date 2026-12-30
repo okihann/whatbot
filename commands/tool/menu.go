@@ -37,6 +37,73 @@ func init() {
 	handlers.RegisterInteractiveSessionHandler(handleMenuInteraction)
 }
 
+func menuQuickButtons(lang, prefix string, includeClassic bool) []utils.QuickReply {
+	nextLang := i18n.LangEN
+	if strings.EqualFold(lang, i18n.LangEN) {
+		nextLang = i18n.LangID
+	}
+	btns := []utils.QuickReply{
+		{ID: prefix + "menu all", Text: i18n.T(lang, "btn.all_cmds")},
+		{ID: prefix + "setlang " + nextLang, Text: i18n.T(lang, "btn.switch_lang")},
+	}
+	if includeClassic {
+		btns = append(btns, utils.QuickReply{ID: prefix + "menu text", Text: i18n.T(lang, "btn.classic_menu")})
+	} else {
+		btns = append(btns, utils.QuickReply{ID: prefix + "help", Text: i18n.T(lang, "btn.main_menu")})
+	}
+	return btns
+}
+
+func buildRichMenuDataLang(lang, botName, prefix string, cats []string) utils.RichMenuData {
+	allowed := make(map[string]bool, len(cats))
+	for _, c := range cats {
+		allowed[c] = true
+	}
+
+	byCat := make(map[string][]utils.RichMenuCommand, len(cats))
+	total := 0
+	for _, cmd := range handlers.PrimaryCommands {
+		if !handlers.IsCommandAvailable(cmd) {
+			continue
+		}
+		if !allowed[cmd.Category] {
+			continue
+		}
+		byCat[cmd.Category] = append(byCat[cmd.Category], utils.RichMenuCommand{
+			Name: cmd.Name,
+			Desc: i18n.CommandDescription(lang, cmd.Name, cmd.Description),
+		})
+		total++
+	}
+
+	richCats := make([]utils.RichMenuCategory, 0, len(cats))
+	for _, c := range cats {
+		cmds := byCat[c]
+		if len(cmds) == 0 {
+			continue
+		}
+		sort.Slice(cmds, func(i, j int) bool { return cmds[i].Name < cmds[j].Name })
+		richCats = append(richCats, utils.RichMenuCategory{
+			Key:      c,
+			Title:    i18n.CategoryTitle(lang, c),
+			Emoji:    categoryEmoji(c),
+			Commands: cmds,
+		})
+	}
+
+	return utils.RichMenuData{
+		BotName:    botName,
+		Subtitle:   i18n.T(lang, "menu.assistant", botName, total),
+		Prefix:     prefix,
+		Footer:     i18n.T(lang, "menu.footer", len(cats), prefix, prefix, prefix),
+		PrevLabel:  i18n.T(lang, "menu.prev"),
+		NextLabel:  i18n.T(lang, "menu.next"),
+		CmdsUnit:   i18n.T(lang, "menu.cmds_unit"),
+		TotalCmds:  total,
+		Categories: richCats,
+	}
+}
+
 func executeMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	prefix := "."
@@ -63,14 +130,38 @@ func executeMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 	query = strings.TrimPrefix(query, ".")
 	query = strings.TrimPrefix(query, "/")
 
+	sendClassicMenu := func() {
+		userName := strings.TrimSpace(msg.Info.PushName)
+		if userName == "" {
+			userName = "User"
+		}
+		text := renderMainMenuLang(lang, botName, prefix, userName, cats)
+		resp, err := utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", text, botName, menuQuickButtons(lang, prefix, false))
+		if err != nil {
+			return
+		}
+		session.StoreInteractiveSession(resp.ID, &session.InteractiveSession{
+			Type:   menuSessionType,
+			UserID: msg.Info.Sender.ToNonAD().String(),
+			Data: &menuState{
+				Categories: cats,
+				IncludeOwn: isOwner,
+			},
+		})
+	}
+
 	if query != "" {
+		if query == "text" || query == "classic" || query == "teks" {
+			sendClassicMenu()
+			return
+		}
 		if query == "all" || query == "semua" {
-			utils.SendReply(client, msg.Info.Chat, renderAllCommandsLang(lang, prefix, cats))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderAllCommandsLang(lang, prefix, cats), botName, menuQuickButtons(lang, prefix, false))
 			return
 		}
 		// Match a category name (canonical, English, Indonesian, or legacy alias).
 		if cat, ok := matchCategory(cats, query); ok {
-			utils.SendReply(client, msg.Info.Chat, renderCategoryMenuLang(lang, prefix, cat))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderCategoryMenuLang(lang, prefix, cat), botName, menuQuickButtons(lang, prefix, false))
 			return
 		}
 		// Match a specific command name or alias.
@@ -83,32 +174,22 @@ func executeMenu(client *whatsmeow.Client, msg *events.Message, args []string) {
 				utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "err.web_off"))
 				return
 			}
-			utils.SendReply(client, msg.Info.Chat, renderCommandDetailLang(lang, prefix, cmd))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderCommandDetailLang(lang, prefix, cmd), botName, menuQuickButtons(lang, prefix, false))
 			return
 		}
 		utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "menu.not_found", query, prefix))
 		return
 	}
 
-	userName := strings.TrimSpace(msg.Info.PushName)
-	if userName == "" {
-		userName = "User"
+	// Default .help / .menu: send the interactive tabbed i18n HTML menu with
+	// rich-fix hydration, falling back seamlessly to the button+text menu on error.
+	richMenu := buildRichMenuDataLang(lang, botName, prefix, cats)
+	if len(richMenu.Categories) > 0 {
+		if _, err := utils.SendRichHTMLMenu(client, msg.Info.Chat, richMenu); err == nil {
+			return
+		}
 	}
-
-	text := renderMainMenuLang(lang, botName, prefix, userName, cats)
-	resp, err := utils.SendReply(client, msg.Info.Chat, text)
-	if err != nil {
-		return
-	}
-
-	session.StoreInteractiveSession(resp.ID, &session.InteractiveSession{
-		Type:   menuSessionType,
-		UserID: msg.Info.Sender.ToNonAD().String(),
-		Data: &menuState{
-			Categories: cats,
-			IncludeOwn: isOwner,
-		},
-	})
+	sendClassicMenu()
 }
 
 func handleMenuInteraction(client *whatsmeow.Client, msg *events.Message) bool {
@@ -127,7 +208,7 @@ func handleMenuInteraction(client *whatsmeow.Client, msg *events.Message) bool {
 				utils.SendReply(client, msg.Info.Chat, i18n.T(lang, "menu.owner_denied"))
 				return true
 			}
-			utils.SendReply(client, msg.Info.Chat, renderCategoryMenuLang(lang, prefix, cat))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderCategoryMenuLang(lang, prefix, cat), "NopeBot", menuQuickButtons(lang, prefix, false))
 			return true
 		}
 	}

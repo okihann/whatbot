@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"bot/ai"
+	"bot/config"
 	db "bot/databases"
 	"bot/handlers"
+	"bot/i18n"
 	"bot/types"
 	"bot/utils"
 
@@ -39,8 +41,10 @@ func init() {
 
 	cmds := []types.Command{
 		{Name: "minigame", Category: "games", RequiresWeb: true, Description: "Open the NopeBot Web Arcade hub (12 playable HTML5 games + in-chat boards).", Execute: cmdArcade("snake")},
-		{Name: "2048", Category: "games", Description: "Play 2048 right in chat (reply w/a/s/d) or in the Web Arcade!", Execute: cmd2048},
-		{Name: "minesweeper", Category: "games", Description: "Play 5x5 Minesweeper in chat (reply row,col like 2,3) or Web Arcade!", Execute: cmdMinesweeper},
+		{Name: "cardgame", Aliases: []string{"htmlgame", "bubblegame"}, Category: "games", Description: "Play a rich HTML5 minigame inside a WhatsApp bubble with .leaderboard score claiming! Usage: .cardgame [2048|minesweeper|snake|tictactoe]", Usage: ".cardgame [2048|minesweeper|snake|tictactoe]", Execute: cmdCardGame},
+		{Name: "claimscore", Aliases: []string{"submitscore", "cscore"}, Category: "games", Description: "Claim a signed score from a rich HTML5 card game onto .leaderboard. Usage: .claimscore <game> <score> <token>", Usage: ".claimscore <game> <score> <token>", Execute: cmdClaimScore},
+		{Name: "2048", Category: "games", Description: "Play 2048 inside a WhatsApp bubble card (or `.2048 chat` for chat buttons).", Execute: cmd2048},
+		{Name: "minesweeper", Category: "games", Description: "Play 5x5 Minesweeper inside a WhatsApp bubble card (or `.minesweeper chat` for chat mode).", Execute: cmdMinesweeper},
 		{Name: "sudoku", Category: "games", RequiresWeb: true, Description: "Play Sudoku in the Web Arcade.", Execute: cmdArcade("sudoku")},
 		{Name: "snake", Category: "games", RequiresWeb: true, Description: "Play Snake in the Web Arcade.", Execute: cmdArcade("snake")},
 		{Name: "tetris", Category: "games", RequiresWeb: true, Description: "Play Tetris in the Web Arcade.", Execute: cmdArcade("tetris")},
@@ -69,6 +73,19 @@ func arcadeURL(slug, user, group string) string {
 	return fmt.Sprintf("%s/games/%s?user=%s&group=%s", base, slug, user, group)
 }
 
+var (
+	buttons2048 = []utils.QuickReply{
+		{ID: "w", Text: "⬆️ Up"},
+		{ID: "a", Text: "⬅️ Left"},
+		{ID: "s", Text: "⬇️ Down"},
+		{ID: "d", Text: "➡️ Right"},
+		{ID: "stop", Text: "🛑 Stop"},
+	}
+	buttonsMinesweeper = []utils.QuickReply{
+		{ID: "stop", Text: "🛑 Stop"},
+	}
+)
+
 func cmdArcade(slug string) func(*whatsmeow.Client, *events.Message, []string) {
 	return func(client *whatsmeow.Client, msg *events.Message, args []string) {
 		uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
@@ -77,10 +94,16 @@ func cmdArcade(slug string) func(*whatsmeow.Client, *events.Message, []string) {
 			gid = msg.Info.Chat.ToNonAD().String()
 		}
 		link := arcadeURL(slug, uid, gid)
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf(
-			"🕹️ *NopeBot Arcade — %s*\nPlay directly in your browser (scores auto-save to `.leaderboard`):\n%s\n\n_Available games: 2048, Breakout, DinoRun, FlappyBird, Frogger, Galaga, Minesweeper, Pacman, Racing, Snake, Sudoku, Tetris._",
-			handlers.Title(slug), link,
-		))
+		utils.SendInteractiveButtonsOrText(
+			client, msg.Info.Chat,
+			"🕹️ NopeBot Arcade — "+handlers.Title(slug),
+			fmt.Sprintf("Play directly in your browser (scores auto-save to `.leaderboard`):\n%s\n\n_Available games: 2048, Breakout, DinoRun, FlappyBird, Frogger, Galaga, Minesweeper, Pacman, Racing, Snake, Sudoku, Tetris._", link),
+			"NopeBot Arcade",
+			[]utils.InteractiveButton{
+				{Name: "cta_url", DisplayText: "🕹️ Open " + handlers.Title(slug), URL: link},
+				{Name: "quick_reply", DisplayText: "🏆 Leaderboard", ID: ".leaderboard"},
+			},
+		)
 	}
 }
 
@@ -143,11 +166,116 @@ func render2048(b [4][4]int, score int) string {
 		}
 		sb.WriteByte('\n')
 	}
-	sb.WriteString("```\nReply `w` (up), `a` (left), `s` (down), `d` (right), or `stop`.")
+	sb.WriteString("```\nTap a direction button or reply `w`/`a`/`s`/`d` or `stop`.")
 	return sb.String()
 }
 
+func launchRichCardGame(client *whatsmeow.Client, msg *events.Message, slug string) error {
+	conf, _ := config.LoadConfig()
+	botName := "NopeBot"
+	prefix := "."
+	if conf != nil {
+		if strings.TrimSpace(conf.Settings.BotName) != "" {
+			botName = conf.Settings.BotName
+		}
+		if strings.TrimSpace(conf.Settings.Prefix) != "" {
+			prefix = conf.Settings.Prefix
+		}
+	}
+	uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
+	gid := ""
+	if msg.Info.IsGroup {
+		gid = msg.Info.Chat.ToNonAD().String()
+	}
+	lang := i18n.ResolveLang(client, msg)
+	nonce, salt := utils.IssueGameClaimSession(uid, gid, slug)
+	_, err := utils.SendRichGameCard(client, msg.Info.Chat, slug, botName, prefix, nonce, salt, lang)
+	return err
+}
+
+func cmdCardGame(client *whatsmeow.Client, msg *events.Message, args []string) {
+	raw := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	if raw == "" {
+		utils.SendQuickButtonsOrText(
+			client, msg.Info.Chat,
+			"🎮 Playable Bubble Minigames",
+			"Pick a minigame below to play directly inside a WhatsApp bubble (zero chat spam + signed `.claimscore` for `.leaderboard`!):",
+			"Rich HTML5 Arcade",
+			[]utils.QuickReply{
+				{ID: ".cardgame 2048", Text: "🔢 2048"},
+				{ID: ".cardgame minesweeper", Text: "💣 Minesweeper"},
+				{ID: ".cardgame snake", Text: "🐍 Snake"},
+				{ID: ".cardgame tictactoe", Text: "❌⭕ Tic-Tac-Toe"},
+			},
+		)
+		return
+	}
+	slug := utils.NormalizeRichGame(raw)
+	if slug == "" {
+		utils.SendReply(client, msg.Info.Chat, "⚠️ Available bubble games: `2048`, `minesweeper`, `snake`, `tictactoe`.\nExample: `.cardgame 2048`")
+		return
+	}
+	if err := launchRichCardGame(client, msg, slug); err != nil {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Failed to send `%s` rich game card: %v\n_Tip: Try `.%s chat` for chat mode._", slug, err, slug))
+	}
+}
+
+func cmdClaimScore(client *whatsmeow.Client, msg *events.Message, args []string) {
+	fields := strings.Fields(strings.Join(args, " "))
+	if len(fields) < 3 {
+		utils.SendReply(client, msg.Info.Chat, "🏆 Usage: `.claimscore <game> <score> <token>`\n_(Tap *Claim Score* inside a `.cardgame` bubble to copy your signed command.)_")
+		return
+	}
+	gameSlug := utils.NormalizeRichGame(fields[0])
+	score, err := strconv.Atoi(fields[1])
+	if err != nil || gameSlug == "" {
+		utils.SendReply(client, msg.Info.Chat, "❌ Invalid game or score. Usage: `.claimscore <2048|minesweeper|snake|tictactoe> <score> <token>`")
+		return
+	}
+	uid := utils.ResolvePhoneNumber(client, msg.Info.Sender, msg.Info.SenderAlt)
+	groupID, verifyErr := utils.VerifyAndConsumeGameClaim(uid, gameSlug, score, fields[2])
+	if verifyErr != nil {
+		utils.SendReply(client, msg.Info.Chat, "❌ Could not claim score: "+verifyErr.Error())
+		return
+	}
+
+	// Scale leaderboard points & coins fairly across games.
+	pts := int64(score)
+	if gameSlug == "2048" {
+		pts = max(int64(10), int64(score)/20)
+	}
+	if pts > 250 {
+		pts = 250
+	}
+	coins := max(int64(5), pts/2)
+
+	if store := db.GetBotStore(); store != nil {
+		if groupID == "" && msg.Info.IsGroup {
+			groupID = msg.Info.Chat.ToNonAD().String()
+		}
+		_ = store.RecordGameResult(uid, groupID, gameSlug, true, false, pts)
+		_, _ = store.AddBalance(uid, coins, "CardGame score: "+gameSlug)
+	}
+
+	utils.SendQuickButtonsOrText(
+		client, msg.Info.Chat, "",
+		fmt.Sprintf("🏆 *Score Claimed!*\n• Game: *%s*\n• Score: `%d`\n• Leaderboard: `+%d pts` | Coins: `+%d`", handlers.Title(gameSlug), score, pts, coins),
+		"NopeBot Leaderboard",
+		[]utils.QuickReply{
+			{ID: ".leaderboard", Text: "🏆 Leaderboard"},
+			{ID: ".cardgame " + gameSlug, Text: "🔄 Play Again"},
+		},
+	)
+}
+
 func cmd2048(client *whatsmeow.Client, msg *events.Message, args []string) {
+	mode := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	if mode != "chat" && mode != "text" {
+		if err := launchRichCardGame(client, msg, "2048"); err == nil {
+			return
+		}
+	}
+
 	s := &miniSession{Kind: "2048", Expires: time.Now().Add(10 * time.Minute)}
 	addTile2048(&s.Board2048)
 	addTile2048(&s.Board2048)
@@ -164,10 +292,17 @@ func cmd2048(client *whatsmeow.Client, msg *events.Message, args []string) {
 		}
 		out += "\n🌐 Web version: " + arcadeURL("2048", uid, gid)
 	}
-	utils.SendReply(client, msg.Info.Chat, out)
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", out, "2048 MiniGame", buttons2048)
 }
 
 func cmdMinesweeper(client *whatsmeow.Client, msg *events.Message, args []string) {
+	mode := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	if mode != "chat" && mode != "text" {
+		if err := launchRichCardGame(client, msg, "minesweeper"); err == nil {
+			return
+		}
+	}
+
 	s := &miniSession{Kind: "minesweeper", Expires: time.Now().Add(10 * time.Minute)}
 	placed := 0
 	for placed < 5 {
@@ -180,7 +315,7 @@ func cmdMinesweeper(client *whatsmeow.Client, msg *events.Message, args []string
 	miniMu.Lock()
 	miniSessions[msg.Info.Chat.ToNonAD().String()] = s
 	miniMu.Unlock()
-	utils.SendReply(client, msg.Info.Chat, renderMinesweeper(s, false)+"\nReply `row,col` (1-5, e.g. `2,3`) or `stop`.")
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderMinesweeper(s, false)+"\nReply `row,col` (1-5, e.g. `2,3`) or tap Stop.", "Minesweeper 5x5", buttonsMinesweeper)
 }
 
 func countMines(s *miniSession, r, c int) int {
@@ -292,7 +427,7 @@ func handleMiniReply(client *whatsmeow.Client, msg *events.Message) bool {
 			s.Score += gained
 			addTile2048(&s.Board2048)
 		}
-		utils.SendReply(client, msg.Info.Chat, render2048(s.Board2048, s.Score))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", render2048(s.Board2048, s.Score), "2048 MiniGame", buttons2048)
 		return true
 
 	case "minesweeper":
@@ -314,7 +449,7 @@ func handleMiniReply(client *whatsmeow.Client, msg *events.Message) bool {
 			miniMu.Lock()
 			delete(miniSessions, key)
 			miniMu.Unlock()
-			utils.SendReply(client, msg.Info.Chat, "💥 *BOOM! You hit a mine!*\n"+renderMinesweeper(s, true))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "💥 *BOOM! You hit a mine!*\n"+renderMinesweeper(s, true), "Minesweeper 5x5", []utils.QuickReply{{ID: ".minesweeper", Text: "🔄 Play Again"}})
 			return true
 		}
 		s.Score += 10
@@ -336,10 +471,10 @@ func handleMiniReply(client *whatsmeow.Client, msg *events.Message) bool {
 				}
 				_ = store.RecordGameResult(uid, gid, "minesweeper", true, false, int64(s.Score))
 			}
-			utils.SendReply(client, msg.Info.Chat, "🎉 *MINESWEEPER CLEARED!*\n"+renderMinesweeper(s, true))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🎉 *MINESWEEPER CLEARED!*\n"+renderMinesweeper(s, true), "Minesweeper 5x5", []utils.QuickReply{{ID: ".minesweeper", Text: "🔄 Play Again"}})
 			return true
 		}
-		utils.SendReply(client, msg.Info.Chat, renderMinesweeper(s, false))
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", renderMinesweeper(s, false), "Minesweeper 5x5", buttonsMinesweeper)
 		return true
 	}
 	return false

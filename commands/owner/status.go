@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -18,6 +19,8 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
+
+var statusSplitBusy atomic.Bool
 
 func init() {
 	handlers.RegisterCommand(types.Command{
@@ -84,10 +87,38 @@ func formatSplitPartCaption(baseCaption string, partNum, totalParts int) string 
 	return fmt.Sprintf("%s (%d/%d)", base, partNum, totalParts)
 }
 
+func uploadStatusVideoFile(ctx context.Context, client *whatsmeow.Client, videoPath string) (whatsmeow.UploadResponse, error) {
+	f, err := os.Open(videoPath)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	defer f.Close()
+	return client.UploadReader(ctx, f, nil, whatsmeow.MediaVideo)
+}
+
+func downloadStatusMediaToFile(ctx context.Context, client *whatsmeow.Client, downloadable whatsmeow.DownloadableMessage, dstPath string) error {
+	f, err := os.Create(dstPath)
+	if err != nil {
+		return err
+	}
+	dlErr := client.DownloadToFile(ctx, downloadable, f)
+	closeErr := f.Close()
+	if dlErr != nil {
+		_ = os.Remove(dstPath)
+		return dlErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dstPath)
+		return closeErr
+	}
+	return nil
+}
+
 func postVideoStatus(
 	client *whatsmeow.Client,
 	chatJID waTypes.JID,
-	data []byte,
+	downloadable whatsmeow.DownloadableMessage,
+	fileName string,
 	mime string,
 	fromDoc bool,
 	origSeconds *uint32,
@@ -97,37 +128,64 @@ func postVideoStatus(
 	split bool,
 	splitSeconds int,
 ) {
-	tempDir := "temp"
-	_ = os.MkdirAll(tempDir, 0755)
-
 	if split {
-		utils.SendReply(client, chatJID, fmt.Sprintf("✂️ Splitting video into %ds H.264 status parts...", splitSeconds))
-		stamp := time.Now().UnixNano()
-		srcPath := filepath.Join(tempDir, fmt.Sprintf("status_src_%d.bin", stamp))
-		if err := os.WriteFile(srcPath, data, 0644); err != nil {
-			utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to stage video for splitting: %v", err))
+		if !statusSplitBusy.CompareAndSwap(false, true) {
+			utils.SendReply(client, chatJID, "⏳ Another `.status --split` job is already running. Please wait for it to finish before starting a second one.")
 			return
 		}
-		defer os.Remove(srcPath)
+		defer statusSplitBusy.Store(false)
+		utils.SendReply(client, chatJID, fmt.Sprintf("✂️ Downloading & splitting video into %ds status parts...", splitSeconds))
+	} else if fromDoc {
+		utils.SendReply(client, chatJID, "Converting video document to status and generating thumbnail...")
+	} else {
+		utils.SendReply(client, chatJID, "Processing video status...")
+	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+
+	tempDir := "temp"
+	_ = os.MkdirAll(tempDir, 0755)
+	stamp := time.Now().UnixNano()
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
+	if ext == "" || len(ext) > 8 {
+		ext = ".mp4"
+	}
+	srcPath := filepath.Join(tempDir, fmt.Sprintf("status_src_%d%s", stamp, ext))
+
+	// Stream download directly to disk instead of holding large video bytes in Go heap.
+	if err := downloadStatusMediaToFile(ctx, client, downloadable, srcPath); err != nil {
+		utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to download video: %v", err))
+		return
+	}
+	defer os.Remove(srcPath)
+
+	if split {
 		splitDir := filepath.Join(tempDir, fmt.Sprintf("status_split_%d", stamp))
 		defer os.RemoveAll(splitDir)
 
-		parts, err := utils.SplitVideoForStatus(srcPath, splitDir, splitSeconds)
+		parts, streamCopied, err := utils.SplitVideoForStatusWithMode(srcPath, splitDir, splitSeconds)
 		if err != nil {
 			utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to split video: %v", err))
 			return
 		}
+		// Free the full source file immediately now that parts are on disk.
+		_ = os.Remove(srcPath)
 
 		var postedIDs []string
 		for idx, partPath := range parts {
-			partData, readErr := os.ReadFile(partPath)
-			if readErr != nil || len(partData) == 0 {
-				utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to read split part %d/%d: %v", idx+1, len(parts), readErr))
-				return
-			}
 			jpegThumb, seconds := utils.ExtractVideoMeta(partPath)
-			uploaded, upErr := client.Upload(context.Background(), partData, whatsmeow.MediaVideo)
+			uploadPath := partPath
+			uploaded, upErr := uploadStatusVideoFile(ctx, client, uploadPath)
+			if upErr != nil && utils.IsHTTP413Error(upErr) {
+				fitPath := partPath + ".fit.mp4"
+				if utils.CompressVideoFast(partPath, fitPath, 14, seconds, false) {
+					jpegThumb, seconds = utils.ExtractVideoMeta(fitPath)
+					uploaded, upErr = uploadStatusVideoFile(ctx, client, fitPath)
+					_ = os.Remove(fitPath)
+				}
+			}
+			_ = os.Remove(partPath)
 			if upErr != nil {
 				utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to upload part %d/%d: %v", idx+1, len(parts), upErr))
 				return
@@ -146,7 +204,7 @@ func postVideoStatus(
 					Seconds:       proto.Uint32(seconds),
 				},
 			}
-			resp, sendErr := utils.SendStatusBroadcast(context.Background(), client, partMsg)
+			resp, sendErr := utils.SendStatusBroadcast(ctx, client, partMsg)
 			if sendErr != nil {
 				utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to post part %d/%d (posted %d): %v", idx+1, len(parts), len(postedIDs), sendErr))
 				return
@@ -161,8 +219,12 @@ func postVideoStatus(
 			utils.SendReply(client, chatJID, fmt.Sprintf("✅ Status successfully posted!\n*ID:* `%s`\n_(To revoke globally, reply with: /status delete %s)_", postedIDs[0], postedIDs[0]))
 			return
 		}
+		modeNote := "transcoded"
+		if streamCopied {
+			modeNote = "instant stream-copy"
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "✅ Video split & posted in *%d parts* (%ds chunks):\n", len(postedIDs), splitSeconds)
+		fmt.Fprintf(&b, "✅ Video split & posted in *%d parts* (%ds chunks, %s):\n", len(postedIDs), splitSeconds, modeNote)
 		for i, id := range postedIDs {
 			fmt.Fprintf(&b, "• Part %d: `%s`\n", i+1, id)
 		}
@@ -181,25 +243,26 @@ func postVideoStatus(
 		seconds = *origSeconds
 	}
 
+	uploadPath := srcPath
 	if fromDoc {
-		tempPath := filepath.Join(tempDir, fmt.Sprintf("status_vid_%d.bin", time.Now().UnixNano()))
-		_ = os.WriteFile(tempPath, data, 0644)
-		defer os.Remove(tempPath)
-
-		metaPath := tempPath
 		outMime = "video/mp4"
-		mp4Path := tempPath + ".mp4"
-		if utils.EnsureWhatsAppStatusMP4(tempPath, mp4Path, mime) {
+		mp4Path := srcPath + ".mp4"
+		if utils.EnsureWhatsAppStatusMP4(srcPath, mp4Path, mime) {
 			defer os.Remove(mp4Path)
-			if converted, readErr := os.ReadFile(mp4Path); readErr == nil && len(converted) > 0 {
-				data = converted
-				metaPath = mp4Path
-			}
+			uploadPath = mp4Path
 		}
-		jpegThumb, seconds = utils.ExtractVideoMeta(metaPath)
+		jpegThumb, seconds = utils.ExtractVideoMeta(uploadPath)
 	}
 
-	uploaded, err := client.Upload(context.Background(), data, whatsmeow.MediaVideo)
+	uploaded, err := uploadStatusVideoFile(ctx, client, uploadPath)
+	if err != nil && utils.IsHTTP413Error(err) {
+		fitPath := srcPath + ".fit.mp4"
+		if utils.CompressVideoFast(uploadPath, fitPath, 14, seconds, false) {
+			defer os.Remove(fitPath)
+			jpegThumb, seconds = utils.ExtractVideoMeta(fitPath)
+			uploaded, err = uploadStatusVideoFile(ctx, client, fitPath)
+		}
+	}
 	if err != nil {
 		utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to upload video status: %v\n_Tip: For long/large videos, try `.status --split`._", err))
 		return
@@ -221,7 +284,7 @@ func postVideoStatus(
 		vid.Seconds = proto.Uint32(seconds)
 	}
 
-	resp, err := utils.SendStatusBroadcast(context.Background(), client, &waE2E.Message{VideoMessage: vid})
+	resp, err := utils.SendStatusBroadcast(ctx, client, &waE2E.Message{VideoMessage: vid})
 	if err != nil {
 		utils.SendReply(client, chatJID, fmt.Sprintf("❌ Failed to send status: %v", err))
 		return
@@ -311,15 +374,7 @@ func executeStatus(client *whatsmeow.Client, msg *events.Message, args []string)
 			},
 		}
 	} else if vidMsg != nil {
-		if !splitVideo {
-			utils.SendReply(client, msg.Info.Chat, "Processing video status...")
-		}
-		data, err := client.Download(context.Background(), vidMsg)
-		if err != nil {
-			utils.SendReply(client, msg.Info.Chat, "Failed to download video.")
-			return
-		}
-		postVideoStatus(client, msg.Info.Chat, data, vidMsg.GetMimetype(), false, vidMsg.Seconds, vidMsg.JPEGThumbnail, vidMsg.GifPlayback, caption, splitVideo, splitSeconds)
+		postVideoStatus(client, msg.Info.Chat, vidMsg, "video.mp4", vidMsg.GetMimetype(), false, vidMsg.Seconds, vidMsg.JPEGThumbnail, vidMsg.GifPlayback, caption, splitVideo, splitSeconds)
 		return
 	} else if audioMsg != nil {
 		utils.SendReply(client, msg.Info.Chat, "Processing audio status...")
@@ -351,15 +406,7 @@ func executeStatus(client *whatsmeow.Client, msg *events.Message, args []string)
 		mime := docMsg.GetMimetype()
 
 		if utils.IsVideoDocument(mime, docMsg.GetFileName()) {
-			if !splitVideo {
-				utils.SendReply(client, msg.Info.Chat, "Converting video document to status and generating thumbnail...")
-			}
-			data, err := client.Download(context.Background(), docMsg)
-			if err != nil {
-				utils.SendReply(client, msg.Info.Chat, "Failed to download document.")
-				return
-			}
-			postVideoStatus(client, msg.Info.Chat, data, mime, true, nil, nil, nil, caption, splitVideo, splitSeconds)
+			postVideoStatus(client, msg.Info.Chat, docMsg, docMsg.GetFileName(), mime, true, nil, nil, nil, caption, splitVideo, splitSeconds)
 			return
 		} else if strings.HasPrefix(mime, "image/") {
 			utils.SendReply(client, msg.Info.Chat, "Converting image document to status...")

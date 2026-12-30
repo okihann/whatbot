@@ -225,11 +225,25 @@ func cmdDungeon(client *whatsmeow.Client, msg *events.Message, args []string) {
 	activeDung[msg.Info.Chat.ToNonAD().String()] = d
 	combatMu.Unlock()
 
-	utils.SendReply(client, msg.Info.Chat, pickLang(client, msg,
-		fmt.Sprintf("🏰 *DUNGEON LANTAI 1 — %s*\n❤️ Boss HP: `%d/%d` | ❤️ HP Kamu: `%d/%d` | 🔮 MP: `%d/%d`\n\nKetik aksi: `attack`, `fireball` (20 MP), `heal` (18 MP), `defend`, atau `flee`!", d.BossName, d.BossHP, d.BossMaxHP, p.Character.Stats.Health, p.Character.Stats.MaxHealth, p.Character.Stats.Mana, p.Character.Stats.MaxMana),
-		fmt.Sprintf("🏰 *DUNGEON FLOOR 1 — %s*\n❤️ Boss HP: `%d/%d` | ❤️ Your HP: `%d/%d` | 🔮 MP: `%d/%d`\n\nReply with: `attack`, `fireball` (20 MP), `heal` (18 MP), `defend`, or `flee`!", d.BossName, d.BossHP, d.BossMaxHP, p.Character.Stats.Health, p.Character.Stats.MaxHealth, p.Character.Stats.Mana, p.Character.Stats.MaxMana),
-	))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", pickLang(client, msg,
+		fmt.Sprintf("🏰 *DUNGEON LANTAI 1 — %s*\n❤️ Boss HP: `%d/%d` | ❤️ HP Kamu: `%d/%d` | 🔮 MP: `%d/%d`\n\nPilih aksi di bawah atau ketik: `attack`, `fireball` (20 MP), `heal` (18 MP), `defend`, `flee`!", d.BossName, d.BossHP, d.BossMaxHP, p.Character.Stats.Health, p.Character.Stats.MaxHealth, p.Character.Stats.Mana, p.Character.Stats.MaxMana),
+		fmt.Sprintf("🏰 *DUNGEON FLOOR 1 — %s*\n❤️ Boss HP: `%d/%d` | ❤️ Your HP: `%d/%d` | 🔮 MP: `%d/%d`\n\nTap an action below or reply: `attack`, `fireball` (20 MP), `heal` (18 MP), `defend`, `flee`!", d.BossName, d.BossHP, d.BossMaxHP, p.Character.Stats.Health, p.Character.Stats.MaxHealth, p.Character.Stats.Mana, p.Character.Stats.MaxMana),
+	), "Coinsteel Dungeon", rpgCombatButtons)
 }
+
+var (
+	rpgCombatButtons = []utils.QuickReply{
+		{ID: "attack", Text: "⚔️ Attack"},
+		{ID: "fireball", Text: "🔥 Fireball"},
+		{ID: "heal", Text: "✨ Heal"},
+		{ID: "defend", Text: "🛡️ Defend"},
+		{ID: "flee", Text: "🏃 Flee"},
+	}
+	rpgDuelInviteButtons = []utils.QuickReply{
+		{ID: "accept", Text: "⚔️ Accept"},
+		{ID: "decline", Text: "🏳️ Decline"},
+	}
+)
 
 func cmdTrain(client *whatsmeow.Client, msg *events.Message, args []string) {
 	p, err := rpg.LoadPlayer(playerIDFor(client, msg))
@@ -427,7 +441,7 @@ func cmdDuel(client *whatsmeow.Client, msg *events.Message, args []string) {
 	activeDuels[msg.Info.Chat.ToNonAD().String()] = d
 	combatMu.Unlock()
 
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("⚔️ *HERO DUEL CHALLENGE!*\n*%s* challenges *%s* (Bet: `¥%d`)!\n*%s*, reply `accept` to begin or `decline` to refuse!", p1.Name, p2.Name, bet, p2.Name))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("⚔️ *HERO DUEL CHALLENGE!*\n*%s* challenges *%s* (Bet: `¥%d`)!\n*%s*, tap *Accept* or *Decline* below!", p1.Name, p2.Name, bet, p2.Name), "Hero Duel", rpgDuelInviteButtons)
 }
 
 func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
@@ -474,7 +488,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 			fmt.Fprintf(&log, "⚔️ You struck *%s* for `%d` DMG!\n", dung.BossName, dmg)
 		case "fireball":
 			if p.Character.Stats.Mana < 20 {
-				utils.SendReply(client, msg.Info.Chat, "🔮 Not enough Mana (need 20 MP)! Try `attack` or `defend`.")
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🔮 Not enough Mana (need 20 MP)! Try `attack` or `defend`.", "Coinsteel Dungeon", rpgCombatButtons)
 				return true
 			}
 			p.Character.Stats.Mana -= 20
@@ -483,7 +497,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 			fmt.Fprintf(&log, "🔥 *Fireball* blasted *%s* for `%d` DMG!\n", dung.BossName, dmg)
 		case "heal":
 			if p.Character.Stats.Mana < 18 {
-				utils.SendReply(client, msg.Info.Chat, "🔮 Not enough Mana (need 18 MP)!")
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🔮 Not enough Mana (need 18 MP)!", "Coinsteel Dungeon", rpgCombatButtons)
 				return true
 			}
 			p.Character.Stats.Mana -= 18
@@ -505,7 +519,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 				dung.BossATK = 18 + p.Level*5
 				_ = rpg.SavePlayer(p)
 				fmt.Fprintf(&log, "\n🎉 *Floor 1 Cleared!* Descending to *Floor 2 — %s* (`%d HP`)!\nChoose: `attack`, `fireball`, `heal`, `defend`, `flee`.", dung.BossName, dung.BossHP)
-				utils.SendReply(client, msg.Info.Chat, log.String())
+				utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", log.String(), "Coinsteel Dungeon", rpgCombatButtons)
 				return true
 			}
 			combatMu.Lock()
@@ -521,7 +535,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 			if leveled {
 				fmt.Fprintf(&log, "\n🎉 *LEVEL UP → Lv.%d!*", p.Level)
 			}
-			utils.SendReply(client, msg.Info.Chat, log.String())
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", log.String(), "Coinsteel RPG", rpgHubButtons)
 			return true
 		}
 
@@ -539,12 +553,12 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 			combatMu.Unlock()
 			_ = rpg.SavePlayer(p)
 			log.WriteString("\n💀 You were defeated in the dungeon! Recover with `.eat`.")
-			utils.SendReply(client, msg.Info.Chat, log.String())
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", log.String(), "Coinsteel RPG", []utils.QuickReply{{ID: ".eat", Text: "🍖 Eat"}, {ID: ".rpgprofile", Text: "👑 Profile"}})
 			return true
 		}
 		_ = rpg.SavePlayer(p)
 		fmt.Fprintf(&log, "\nBoss HP: `%d/%d` | Your HP: `%d/%d` | MP: `%d/%d`", dung.BossHP, dung.BossMaxHP, p.Character.Stats.Health, p.Character.Stats.MaxHealth, p.Character.Stats.Mana, p.Character.Stats.MaxMana)
-		utils.SendReply(client, msg.Info.Chat, log.String())
+		utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", log.String(), "Coinsteel Dungeon", rpgCombatButtons)
 		return true
 	}
 
@@ -573,7 +587,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 		if text == "accept" || text == "terima" {
 			duel.Accepted = true
 			duel.ExpiresAt = time.Now().Add(5 * time.Minute)
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("⚔️ *DUEL STARTED!* *%s* (`%d HP`) vs *%s* (`%d HP`)\n*%s*'s turn! Reply: `attack`, `fireball`, `heal`, `defend`, or `flee`.", duel.P1Name, duel.P1HP, duel.P2Name, duel.P2HP, duel.P1Name))
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("⚔️ *DUEL STARTED!* *%s* (`%d HP`) vs *%s* (`%d HP`)\n*%s*'s turn! Tap a skill below.", duel.P1Name, duel.P1HP, duel.P2Name, duel.P2HP, duel.P1Name), "Hero Duel", rpgCombatButtons)
 			return true
 		}
 		return false
@@ -640,7 +654,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 		actionLog = fmt.Sprintf("⚔️ *%s* slashed *%s* for `%d` DMG!", actorName, oppName, dmg)
 	case "fireball":
 		if *curMP < 20 {
-			utils.SendReply(client, msg.Info.Chat, "🔮 Not enough MP (need 20)! Use `attack` or `defend`.")
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🔮 Not enough MP (need 20)! Use `attack` or `defend`.", "Hero Duel", rpgCombatButtons)
 			return true
 		}
 		*curMP -= 20
@@ -652,7 +666,7 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 		actionLog = fmt.Sprintf("🔥 *%s* cast Fireball on *%s* for `%d` DMG!", actorName, oppName, dmg)
 	case "heal":
 		if *curMP < 18 {
-			utils.SendReply(client, msg.Info.Chat, "🔮 Not enough MP (need 18)!")
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", "🔮 Not enough MP (need 18)!", "Hero Duel", rpgCombatButtons)
 			return true
 		}
 		*curMP -= 18
@@ -674,6 +688,6 @@ func handleRPGCombatReply(client *whatsmeow.Client, msg *events.Message) bool {
 
 	duel.Turn = oppID
 	duel.ExpiresAt = time.Now().Add(5 * time.Minute)
-	utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("%s\n• %s: `%d HP` / `%d MP`\n• %s: `%d HP` / `%d MP`\n\nNext turn: *%s* (`attack`, `fireball`, `heal`, `defend`, `flee`)", actionLog, duel.P1Name, duel.P1HP, duel.P1MP, duel.P2Name, duel.P2HP, duel.P2MP, oppName))
+	utils.SendQuickButtonsOrText(client, msg.Info.Chat, "", fmt.Sprintf("%s\n• %s: `%d HP` / `%d MP`\n• %s: `%d HP` / `%d MP`\n\nNext turn: *%s*", actionLog, duel.P1Name, duel.P1HP, duel.P1MP, duel.P2Name, duel.P2HP, duel.P2MP, oppName), "Hero Duel", rpgCombatButtons)
 	return true
 }

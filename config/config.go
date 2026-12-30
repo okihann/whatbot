@@ -15,24 +15,12 @@ type BotSettings struct {
 	OwnerJIDs []string `json:"ownerJIDs"`
 }
 
-// HelpMenuTemplate holds optional legacy template strings kept for backwards compatibility.
-type HelpMenuTemplate struct {
-	MainMenu     string `json:"mainMenu,omitempty"`
-	CategoryMenu string `json:"categoryMenu,omitempty"`
-}
-
-type AIModel struct {
-	Name string `json:"name"` // User-friendly name (e.g., "Mistral 7B (Free)")
-	ID   string `json:"id"`   // API-specific ID (e.g., "mistralai/mistral-7b-instruct:free")
-}
-
-// APISettings holds API keys and model definitions (used as fallback when .env is unset).
+// APISettings holds optional API keys (used as fallback when .env is unset).
 type APISettings struct {
-	GroqAPIKey       string    `json:"groqApiKey"`
-	OpenRouterAPIKey string    `json:"openRouterApiKey"`
-	JinaAPIKeys      []string  `json:"jinaApiKeys,omitempty"`
-	TavilyAPIKeys    []string  `json:"tavilyApiKeys,omitempty"`
-	AvailableModels  []AIModel `json:"availableModels,omitempty"`
+	GroqAPIKey       string   `json:"groqApiKey"`
+	OpenRouterAPIKey string   `json:"openRouterApiKey"`
+	JinaAPIKeys      []string `json:"jinaApiKeys,omitempty"`
+	TavilyAPIKeys    []string `json:"tavilyApiKeys,omitempty"`
 }
 
 // WebServerSettings controls the built-in WhatsApp Web UI, Arcade, and AI API server.
@@ -65,22 +53,21 @@ type VideoSettings struct {
 	TargetMaxMB int    `json:"targetMaxMB"` // target max MB when compressing for WhatsApp CDN
 }
 
+// DownloaderSettings holds optional downloader configuration.
 type DownloaderSettings struct {
-	CookiesFile    string `json:"cookiesFile"`
-	CatboxUserHash string `json:"catboxUserHash"`
+	CookiesFile string `json:"cookiesFile"`
 }
 
 // Config is the top-level structure for config.json.
 // Environment variables (.env) override config.json values when explicitly set.
 type Config struct {
-	Settings         BotSettings        `json:"botSettings"`
-	WebServer        WebServerSettings  `json:"webServer"`
-	Storage          StorageSettings    `json:"storage"`
-	Memory           MemorySettings     `json:"memory"`
-	Video            VideoSettings      `json:"video"`
-	APIs             APISettings        `json:"apis"`
-	Downloader       DownloaderSettings `json:"downloader"`
-	HelpMenuTemplate HelpMenuTemplate   `json:"helpMenuTemplate,omitempty"`
+	Settings   BotSettings        `json:"botSettings"`
+	WebServer  WebServerSettings  `json:"webServer"`
+	Storage    StorageSettings    `json:"storage"`
+	Memory     MemorySettings     `json:"memory"`
+	Video      VideoSettings      `json:"video"`
+	APIs       APISettings        `json:"apis"`
+	Downloader DownloaderSettings `json:"downloader"`
 }
 
 var (
@@ -101,7 +88,7 @@ func IsPlaceholderSecret(s string) bool {
 	return strings.HasPrefix(upper, "YOUR_") && strings.HasSuffix(upper, "_HERE")
 }
 
-// defaultConfig provides clean, production-ready defaults when config.json is missing.
+// defaultConfig provides clean, minimal defaults when config.json is missing.
 func defaultConfig() *Config {
 	return &Config{
 		Settings: BotSettings{
@@ -134,17 +121,9 @@ func defaultConfig() *Config {
 		APIs: APISettings{
 			GroqAPIKey:       "",
 			OpenRouterAPIKey: "",
-			AvailableModels: []AIModel{
-				{Name: "Mistral 7B (Free)", ID: "mistralai/mistral-7b-instruct:free"},
-				{Name: "Gemini Flash 1.5", ID: "google/gemini-flash-1.5"},
-				{Name: "Claude 3 Haiku", ID: "anthropic/claude-3-haiku"},
-				{Name: "Llama 3 8B", ID: "meta-llama/llama-3-8b-instruct"},
-				{Name: "GPT-4o mini", ID: "openai/gpt-4o-mini"},
-			},
 		},
 		Downloader: DownloaderSettings{
-			CookiesFile:    "",
-			CatboxUserHash: "",
+			CookiesFile: "",
 		},
 	}
 }
@@ -208,13 +187,34 @@ func applyConfigDefaults(conf *Config) {
 		conf.Video.TargetMaxMB = def.Video.TargetMaxMB
 	}
 
-	if len(conf.APIs.AvailableModels) == 0 {
-		conf.APIs.AvailableModels = def.APIs.AvailableModels
+	if IsPlaceholderSecret(conf.APIs.GroqAPIKey) {
+		conf.APIs.GroqAPIKey = ""
+	}
+	if IsPlaceholderSecret(conf.APIs.OpenRouterAPIKey) {
+		conf.APIs.OpenRouterAPIKey = ""
 	}
 }
 
-// LoadConfig reads config.json, creating it with defaults if missing, and
-// automatically reloads from disk whenever config.json is modified.
+// hasLegacyConfigBloat reports whether raw config.json contains removed legacy
+// keys or unedited placeholder secrets that should be pruned on load.
+func hasLegacyConfigBloat(raw []byte) bool {
+	s := string(raw)
+	for _, needle := range []string{
+		`"helpMenuTemplate"`,
+		`"availableModels"`,
+		`"catboxUserHash"`,
+		`"YOUR_GROQ_API_KEY_HERE"`,
+		`"YOUR_OPENROUTER_API_KEY_HERE"`,
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadConfig reads config.json, creating it with defaults if missing,
+// auto-cleaning legacy/placeholder fields, and reloading whenever modified.
 func LoadConfig() (*Config, error) {
 	configMutex.Lock()
 	defer configMutex.Unlock()
@@ -232,6 +232,15 @@ func LoadConfig() (*Config, error) {
 			return nil, err
 		}
 		applyConfigDefaults(&conf)
+		if hasLegacyConfigBloat(file) {
+			if cleaned, mErr := json.MarshalIndent(&conf, "", "  "); mErr == nil {
+				if wErr := os.WriteFile(configPath, append(cleaned, '\n'), 0644); wErr == nil {
+					if updatedInfo, sErr := os.Stat(configPath); sErr == nil {
+						info = updatedInfo
+					}
+				}
+			}
+		}
 		configCache = &conf
 		configModTime = info.ModTime()
 		return configCache, nil
@@ -244,7 +253,7 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	if err := os.WriteFile(configPath, append(data, '\n'), 0644); err != nil {
 		return nil, err
 	}
 	if info, statErr := os.Stat(configPath); statErr == nil {
