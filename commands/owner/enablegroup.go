@@ -36,6 +36,7 @@ func enableGroupInStores(groupID string) error {
 			firstErr = err
 		} else {
 			gcfg.Banned = false
+			gcfg.ExplicitlyEnabled = true
 			gcfg.WelcomeEnabled = true
 			gcfg.DisabledCategories = make(map[string]bool)
 			gcfg.DisabledCommands = make(map[string]bool)
@@ -63,7 +64,7 @@ func enableGroupInStores(groupID string) error {
 }
 
 // executeEnableGroup enables all categories and welcome messages in the current
-// group, or across every joined group when called with "all".
+// group, or clears the All-Groups Lock and re-enables every group with "all".
 func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	if !handlers.IsBotOrTenantOwner(client, msg, conf) {
@@ -73,22 +74,47 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 
 	arg := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
 	if arg == "all" {
+		if err := setTenantGroupsDisabled(client, false); err != nil {
+			fmt.Printf("Could not clear tenant GroupsDisabled flag: %v\n", err)
+		}
+
+		seen := make(map[string]bool)
+		var targets []string
+		addTarget := func(gid string) {
+			gid = strings.TrimSpace(gid)
+			if gid == "" || seen[gid] {
+				return
+			}
+			seen[gid] = true
+			targets = append(targets, gid)
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		groups, err := client.GetJoinedGroups(ctx)
-		if err != nil {
-			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Could not retrieve joined groups: %v", err))
-			return
+		if groups, err := client.GetJoinedGroups(ctx); err == nil {
+			for _, g := range groups {
+				addTarget(g.JID.ToNonAD().String())
+			}
 		}
+		if store := db.GetBotStore(); store != nil {
+			if existing, err := store.ListAllGroupConfigs(); err == nil {
+				for _, gcfg := range existing {
+					if gcfg != nil {
+						addTarget(gcfg.GroupJID)
+					}
+				}
+			}
+		}
+
 		updated, failed := 0, 0
-		for _, g := range groups {
-			if err := enableGroupInStores(g.JID.ToNonAD().String()); err != nil {
+		for _, gid := range targets {
+			if err := enableGroupInStores(gid); err != nil {
 				failed++
 			} else {
 				updated++
 			}
 		}
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Re-enabled all features in *%d* group(s) (failed: *%d*).", updated, failed))
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ *All-Groups Lock is now OFF.*\nRe-enabled all features in *%d* group(s) (failed: *%d*).", updated, failed))
 		return
 	}
 

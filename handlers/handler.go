@@ -95,7 +95,46 @@ func RegisterCallHandler(handler CallHandlerFunc) {
 	callHandlers = append(callHandlers, handler)
 }
 
+// disabledGroupAllowedCommands lists owner-only commands that remain callable
+// inside a disabled/banned group so owners can re-enable or manage it while
+// keeping every other command (including owner tests like .ping/.help) silent.
+var disabledGroupAllowedCommands = map[string]bool{
+	"enablegroup":     true,
+	"unbanchat":       true,
+	"disableallgroup": true,
+	"banchat":         true,
+}
+
+// IsGroupDisabled reports whether bot activity is disabled in groupID, either
+// via a per-group Banned flag or via the linked bot tenant's global
+// GroupsDisabled lock (unless the group was explicitly re-enabled).
+func IsGroupDisabled(client *whatsmeow.Client, groupID string) bool {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return false
+	}
+	store := db.GetBotStore()
+	if store == nil {
+		return false
+	}
+	gcfg, _ := store.GetGroupConfig(groupID)
+	if gcfg != nil && gcfg.Banned {
+		return true
+	}
+	if client != nil && client.Store != nil && client.Store.ID != nil {
+		if tenant, err := store.GetTenant(client.Store.ID.ToNonAD().User); err == nil && tenant != nil && tenant.GroupsDisabled {
+			if gcfg == nil || !gcfg.ExplicitlyEnabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func HandleGroupParticipant(client *whatsmeow.Client, evt *events.GroupInfo) {
+	if evt != nil && IsGroupDisabled(client, evt.JID.ToNonAD().String()) {
+		return
+	}
 	for _, h := range groupParticipantHandlers {
 		h(client, evt)
 	}
@@ -348,11 +387,16 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 	isOwner := IsBotOrTenantOwner(client, msg, conf)
 
 	// Per-bot tenant AutoRead / SelfMode / GroupMode enforcement.
+	groupDisabled := false
+	if msg.Info.IsGroup {
+		groupDisabled = IsGroupDisabled(client, msg.Info.Chat.ToNonAD().String())
+	}
+
 	var tenant *db.BotTenant
 	if store := db.GetBotStore(); store != nil && client != nil && client.Store != nil && client.Store.ID != nil {
 		tenant, _ = store.GetTenant(client.Store.ID.ToNonAD().User)
 		if tenant != nil {
-			if tenant.AutoRead && !msg.Info.IsFromMe {
+			if tenant.AutoRead && !msg.Info.IsFromMe && !groupDisabled {
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
@@ -368,8 +412,17 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 		}
 	}
 
+	// If this group is disabled/banned, non-owners are ignored immediately and
+	// reactions, middlewares, and interactive sessions stay completely silent.
+	if groupDisabled && !isOwner {
+		return
+	}
+
 	// 1. Check if the message is a REACTION.
 	if msg.Message.ReactionMessage != nil {
+		if groupDisabled {
+			return
+		}
 		for _, handler := range reactionHandlers {
 			if handler(client, msg) {
 				return
@@ -379,16 +432,20 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 	}
 
 	// 2. Run registered message middlewares (group security, AFK, activity/XP, auto-respon).
-	for _, mw := range messageMiddlewares {
-		if mw(client, msg) {
-			return
+	if !groupDisabled {
+		for _, mw := range messageMiddlewares {
+			if mw(client, msg) {
+				return
+			}
 		}
 	}
 
 	// 3. Check if the message is part of an INTERACTIVE SESSION (menu, chat games, etc.).
-	for _, handler := range interactiveSessionHandlers {
-		if handler(client, msg) {
-			return
+	if !groupDisabled {
+		for _, handler := range interactiveSessionHandlers {
+			if handler(client, msg) {
+				return
+			}
 		}
 	}
 
@@ -399,7 +456,7 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 	}
 	jid := msg.Info.Chat
 
-	if strings.HasPrefix(text, "->") {
+	if !groupDisabled && strings.HasPrefix(text, "->") {
 		if cmd, ok := Commands["eval"]; ok {
 			if !isOwner {
 				utils.SendReply(client, jid, i18n.TMsg(client, msg, "err.owner_only"))
@@ -433,6 +490,11 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 	cmd, ok := Commands[commandName]
 	if !ok {
 		return
+	}
+	if groupDisabled {
+		if !isOwner || !disabledGroupAllowedCommands[cmd.Name] {
+			return
+		}
 	}
 	if !IsCommandAvailable(cmd) {
 		utils.SendReply(client, jid, i18n.TMsg(client, msg, "err.web_off"))
@@ -484,7 +546,7 @@ func HandleCommand(client *whatsmeow.Client, msg *events.Message) {
 			gcfg, _ = store.GetGroupConfig(groupID)
 		}
 
-		if gcfg != nil && gcfg.Banned && !isOwner {
+		if gcfg != nil && gcfg.Banned && (!isOwner || !disabledGroupAllowedCommands[cmd.Name]) {
 			return
 		}
 

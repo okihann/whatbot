@@ -74,6 +74,7 @@ func initExtraSchema(conn *sql.DB) error {
 	// Safe idempotent column migrations for existing db/botdata.db files.
 	migrations := []string{
 		`ALTER TABLE bot_tenants ADD COLUMN jadibot_locked INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE bot_tenants ADD COLUMN groups_disabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN lang TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN confess_opt_out INTEGER NOT NULL DEFAULT 0`,
 	}

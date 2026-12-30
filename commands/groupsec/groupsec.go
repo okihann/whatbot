@@ -547,6 +547,7 @@ func cmdBanChat(ban bool) func(*whatsmeow.Client, *events.Message, []string) {
 		store := db.GetBotStore()
 		cfg, _ := store.GetGroupConfig(msg.Info.Chat.ToNonAD().String())
 		cfg.Banned = ban
+		cfg.ExplicitlyEnabled = !ban
 		_ = store.SaveGroupConfig(cfg)
 		if ban {
 			utils.SendReply(client, msg.Info.Chat, "🚫 This group has been banned from using the bot.")

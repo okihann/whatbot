@@ -28,12 +28,13 @@ type BotTenant struct {
 	AutoRead      bool   `json:"autoRead"`
 	RejectCall    bool   `json:"rejectCall"`
 	AnswerCall    string `json:"answerCall"`
-	NSFWEnabled   bool   `json:"nsfwEnabled"`
-	JadiBotLocked bool   `json:"jadibotLocked"`
-	PacingMS      int    `json:"pacingMs"`
-	ExpiresAt     int64  `json:"expiresAt"` // 0 = never expires
-	CreatedAt     int64  `json:"createdAt"`
-	Notes         string `json:"notes"`
+	NSFWEnabled    bool   `json:"nsfwEnabled"`
+	JadiBotLocked  bool   `json:"jadibotLocked"`
+	GroupsDisabled bool   `json:"groupsDisabled"`
+	PacingMS       int    `json:"pacingMs"`
+	ExpiresAt      int64  `json:"expiresAt"` // 0 = never expires
+	CreatedAt      int64  `json:"createdAt"`
+	Notes          string `json:"notes"`
 }
 
 // PairingTicketRecord persists a sequential QR pairing queue ticket.
@@ -115,6 +116,7 @@ type GroupConfig struct {
 	AdzanEnabled       bool              `json:"adzanEnabled"`
 	WarnLimit          int               `json:"warnLimit"`
 	Banned             bool              `json:"banned"`
+	ExplicitlyEnabled  bool              `json:"explicitlyEnabled,omitempty"`
 }
 
 // GroupMemberState tracks per-group activity, warns, mute, and ban state.
@@ -364,10 +366,10 @@ func (s *BotStore) GetTenant(accountID string) (*BotTenant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	row := s.db.QueryRow(`SELECT account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, pacing_ms, expires_at, created_at, notes FROM bot_tenants WHERE account_id = ?`, accountID)
+	row := s.db.QueryRow(`SELECT account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, groups_disabled, pacing_ms, expires_at, created_at, notes FROM bot_tenants WHERE account_id = ?`, accountID)
 	var t BotTenant
-	var sm, gm, ar, rc, nsfw, jbLock int
-	err := row.Scan(&t.AccountID, &t.OwnerJID, &t.BotName, &t.Prefix, &sm, &gm, &ar, &rc, &t.AnswerCall, &nsfw, &jbLock, &t.PacingMS, &t.ExpiresAt, &t.CreatedAt, &t.Notes)
+	var sm, gm, ar, rc, nsfw, jbLock, grpDis int
+	err := row.Scan(&t.AccountID, &t.OwnerJID, &t.BotName, &t.Prefix, &sm, &gm, &ar, &rc, &t.AnswerCall, &nsfw, &jbLock, &grpDis, &t.PacingMS, &t.ExpiresAt, &t.CreatedAt, &t.Notes)
 	if err == sql.ErrNoRows {
 		return &BotTenant{AccountID: accountID, BotName: "NopeBot", JadiBotLocked: true, CreatedAt: time.Now().Unix()}, nil
 	}
@@ -380,6 +382,7 @@ func (s *BotStore) GetTenant(accountID string) (*BotTenant, error) {
 	t.RejectCall = rc != 0
 	t.NSFWEnabled = nsfw != 0
 	t.JadiBotLocked = jbLock != 0
+	t.GroupsDisabled = grpDis != 0
 	return &t, nil
 }
 
@@ -394,8 +397,8 @@ func (s *BotStore) SaveTenant(t *BotTenant) error {
 		t.CreatedAt = time.Now().Unix()
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO bot_tenants (account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, pacing_ms, expires_at, created_at, notes)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO bot_tenants (account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, groups_disabled, pacing_ms, expires_at, created_at, notes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET
 			owner_jid = excluded.owner_jid,
 			bot_name = excluded.bot_name,
@@ -407,11 +410,12 @@ func (s *BotStore) SaveTenant(t *BotTenant) error {
 			answer_call = excluded.answer_call,
 			nsfw_enabled = excluded.nsfw_enabled,
 			jadibot_locked = excluded.jadibot_locked,
+			groups_disabled = excluded.groups_disabled,
 			pacing_ms = excluded.pacing_ms,
 			expires_at = excluded.expires_at,
 			notes = excluded.notes
 	`, t.AccountID, t.OwnerJID, t.BotName, t.Prefix, boolInt(t.SelfMode), boolInt(t.GroupMode),
-		boolInt(t.AutoRead), boolInt(t.RejectCall), t.AnswerCall, boolInt(t.NSFWEnabled), boolInt(t.JadiBotLocked),
+		boolInt(t.AutoRead), boolInt(t.RejectCall), t.AnswerCall, boolInt(t.NSFWEnabled), boolInt(t.JadiBotLocked), boolInt(t.GroupsDisabled),
 		t.PacingMS, t.ExpiresAt, t.CreatedAt, t.Notes)
 	return err
 }
@@ -423,7 +427,7 @@ func (s *BotStore) ListTenants() ([]BotTenant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rows, err := s.db.Query(`SELECT account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, pacing_ms, expires_at, created_at, notes FROM bot_tenants ORDER BY created_at DESC`)
+	rows, err := s.db.Query(`SELECT account_id, owner_jid, bot_name, prefix, self_mode, group_mode, auto_read, reject_call, answer_call, nsfw_enabled, jadibot_locked, groups_disabled, pacing_ms, expires_at, created_at, notes FROM bot_tenants ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -432,8 +436,8 @@ func (s *BotStore) ListTenants() ([]BotTenant, error) {
 	var out []BotTenant
 	for rows.Next() {
 		var t BotTenant
-		var sm, gm, ar, rc, nsfw, jbLock int
-		if err := rows.Scan(&t.AccountID, &t.OwnerJID, &t.BotName, &t.Prefix, &sm, &gm, &ar, &rc, &t.AnswerCall, &nsfw, &jbLock, &t.PacingMS, &t.ExpiresAt, &t.CreatedAt, &t.Notes); err != nil {
+		var sm, gm, ar, rc, nsfw, jbLock, grpDis int
+		if err := rows.Scan(&t.AccountID, &t.OwnerJID, &t.BotName, &t.Prefix, &sm, &gm, &ar, &rc, &t.AnswerCall, &nsfw, &jbLock, &grpDis, &t.PacingMS, &t.ExpiresAt, &t.CreatedAt, &t.Notes); err != nil {
 			continue
 		}
 		t.SelfMode = sm != 0
@@ -442,6 +446,7 @@ func (s *BotStore) ListTenants() ([]BotTenant, error) {
 		t.RejectCall = rc != 0
 		t.NSFWEnabled = nsfw != 0
 		t.JadiBotLocked = jbLock != 0
+		t.GroupsDisabled = grpDis != 0
 		out = append(out, t)
 	}
 	return out, nil

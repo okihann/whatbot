@@ -9,9 +9,11 @@ import (
 	"bot/utils"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -45,6 +47,26 @@ func allCommandCategories() []string {
 	return out
 }
 
+func setTenantGroupsDisabled(client *whatsmeow.Client, disabled bool) error {
+	store := db.GetBotStore()
+	if store == nil || client == nil || client.Store == nil || client.Store.ID == nil {
+		return nil
+	}
+	accountID := client.Store.ID.ToNonAD().User
+	if accountID == "" {
+		return nil
+	}
+	t, err := store.GetTenant(accountID)
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		t = &db.BotTenant{AccountID: accountID, BotName: "NopeBot", JadiBotLocked: true}
+	}
+	t.GroupsDisabled = disabled
+	return store.SaveTenant(t)
+}
+
 func disableGroupInStores(groupID string, categories []string) error {
 	var firstErr error
 
@@ -55,7 +77,9 @@ func disableGroupInStores(groupID string, categories []string) error {
 			firstErr = err
 		} else {
 			gcfg.Banned = true
+			gcfg.ExplicitlyEnabled = false
 			gcfg.WelcomeEnabled = false
+			gcfg.GoodbyeEnabled = false
 			if gcfg.DisabledCategories == nil {
 				gcfg.DisabledCategories = make(map[string]bool)
 			}
@@ -90,8 +114,30 @@ func disableGroupInStores(groupID string, categories []string) error {
 	return firstErr
 }
 
-// executeDisableAllGroup disables all categories, bans non-owner chat commands,
-// and turns off welcome messages in every joined group.
+func classifyJoinedGroup(g *waTypes.GroupInfo) (kind string, label string) {
+	if g == nil {
+		return "regular", "Unknown"
+	}
+	name := strings.TrimSpace(g.Name)
+	if name == "" {
+		name = g.JID.User
+	}
+	switch {
+	case g.IsParent:
+		return "community", name + " _(Community)_"
+	case g.IsDefaultSubGroup:
+		return "community", name + " _(Community Announcements)_"
+	case g.LinkedParentJID.User != "":
+		return "community", name + " _(Community Sub-group)_"
+	case g.Suspended:
+		return "regular", name + " _(Suspended)_"
+	default:
+		return "regular", name
+	}
+}
+
+// executeDisableAllGroup turns on the tenant-level All-Groups Lock and disables
+// all categories, welcome/goodbye messages, middlewares, and commands in every group.
 func executeDisableAllGroup(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	if !handlers.IsBotOrTenantOwner(client, msg, conf) {
@@ -99,35 +145,90 @@ func executeDisableAllGroup(client *whatsmeow.Client, msg *events.Message, args 
 		return
 	}
 
-	utils.SendReply(client, msg.Info.Chat, "⏳ Disabling bot features across all joined groups...")
+	utils.SendReply(client, msg.Info.Chat, "⏳ Disabling bot features across all groups...")
+
+	if err := setTenantGroupsDisabled(client, true); err != nil {
+		fmt.Printf("Could not persist tenant GroupsDisabled flag: %v\n", err)
+	}
 
 	categories := allCommandCategories()
+	seen := make(map[string]bool)
+	var allTargets []string
+	addTarget := func(gid string) {
+		gid = strings.TrimSpace(gid)
+		if gid == "" || seen[gid] {
+			return
+		}
+		seen[gid] = true
+		allTargets = append(allTargets, gid)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	groups, err := client.GetJoinedGroups(ctx)
-	if err != nil {
-		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Could not retrieve joined groups: %v", err))
-		return
+	groups, fetchErr := client.GetJoinedGroups(ctx)
+
+	regularCount := 0
+	communityCount := 0
+	var groupLines []string
+	if fetchErr == nil {
+		for _, g := range groups {
+			gid := g.JID.ToNonAD().String()
+			addTarget(gid)
+			kind, label := classifyJoinedGroup(g)
+			if kind == "community" {
+				communityCount++
+			} else {
+				regularCount++
+			}
+			if len(groupLines) < 12 {
+				groupLines = append(groupLines, "• "+label)
+			}
+		}
 	}
 
-	if len(groups) == 0 {
-		utils.SendReply(client, msg.Info.Chat, "ℹ️ This bot is not in any groups right now.")
-		return
+	if msg.Info.IsGroup {
+		addTarget(msg.Info.Chat.ToNonAD().String())
+	}
+	if store := db.GetBotStore(); store != nil {
+		if existing, err := store.ListAllGroupConfigs(); err == nil {
+			for _, gcfg := range existing {
+				if gcfg != nil {
+					addTarget(gcfg.GroupJID)
+				}
+			}
+		}
 	}
 
-	var updatedCount int
-	var errorCount int
-	for _, group := range groups {
-		groupID := group.JID.ToNonAD().String()
-		if err := disableGroupInStores(groupID, categories); err != nil {
-			fmt.Printf("Could not disable group %s: %v\n", groupID, err)
+	updatedCount := 0
+	errorCount := 0
+	for _, gid := range allTargets {
+		if err := disableGroupInStores(gid, categories); err != nil {
+			fmt.Printf("Could not disable group %s: %v\n", gid, err)
 			errorCount++
 			continue
 		}
 		updatedCount++
 	}
 
-	reply := fmt.Sprintf("✅ Disabled bot features in *%d* group(s) (failed: *%d*).\n_Note: Owners can still run `.enablegroup` inside a group or `.enablegroup all` to re-enable._", updatedCount, errorCount)
-	utils.SendReply(client, msg.Info.Chat, reply)
+	var b strings.Builder
+	b.WriteString("✅ *All-Groups Lock is now ON.*\n")
+	if fetchErr != nil {
+		fmt.Fprintf(&b, "• Global lock enabled (WhatsApp group list fetch failed: `%v`, stored groups updated: *%d*).\n", fetchErr, updatedCount)
+	} else {
+		fmt.Fprintf(&b, "• WhatsApp reported *%d* joined group JID(s): *%d* regular", len(groups), regularCount)
+		if communityCount > 0 {
+			fmt.Fprintf(&b, " + *%d* community/announcement", communityCount)
+		}
+		fmt.Fprintf(&b, " (disabled: *%d*, failed: *%d*).\n", updatedCount, errorCount)
+	}
+	if len(groupLines) > 0 {
+		b.WriteString("\n*Joined groups returned by WhatsApp:*\n")
+		b.WriteString(strings.Join(groupLines, "\n"))
+		if len(groups) > len(groupLines) {
+			fmt.Fprintf(&b, "\n• _...and %d more_", len(groups)-len(groupLines))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n_Bot is now completely silent in ALL groups (including newly joined groups and normal owner commands). Use `.enablegroup` inside a group or `.enablegroup all` to re-enable._")
+	utils.SendReply(client, msg.Info.Chat, b.String())
 }
