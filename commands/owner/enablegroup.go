@@ -19,8 +19,8 @@ import (
 func init() {
 	handlers.RegisterCommand(types.Command{
 		Name:        "enablegroup",
-		Description: "Enables all features for the current group (or all groups with '.enablegroup all'). (Owner only)",
-		Usage:       ".enablegroup [all]",
+		Description: "Enables all features for the current group, a specific group ID, or all groups. (Owner only)",
+		Usage:       ".enablegroup [all|<groupID>]",
 		Category:    "owner",
 		OwnerOnly:   true,
 		Execute:     executeEnableGroup,
@@ -84,8 +84,8 @@ func enableGroupForAccount(accountID, groupID string) error {
 	return firstErr
 }
 
-// executeEnableGroup enables this bot account in the current group, or clears
-// this account's All-Groups Lock and re-enables all its groups with "all".
+// executeEnableGroup enables this bot account in the current group, a specific
+// target group ID (from DM or any chat), or clears All-Groups Lock with "all".
 func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []string) {
 	conf, _ := config.LoadConfig()
 	if !handlers.IsBotOrTenantOwner(client, msg, conf) {
@@ -94,8 +94,10 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 	}
 
 	accountID := clientAccountID(client)
-	arg := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
-	if arg == "all" {
+	rawArg := strings.TrimSpace(strings.Join(args, " "))
+	lowerArg := strings.ToLower(rawArg)
+
+	if lowerArg == "all" {
 		if err := setTenantGroupsDisabled(client, false); err != nil {
 			fmt.Printf("Could not clear tenant GroupsDisabled flag: %v\n", err)
 		}
@@ -143,8 +145,50 @@ func executeEnableGroup(client *whatsmeow.Client, msg *events.Message, args []st
 		return
 	}
 
+	// Explicit group ID mode: works from DM or any chat!
+	if rawArg != "" {
+		targetJID, ok := utils.NormalizeGroupJID(rawArg, true)
+		if !ok {
+			utils.SendQuickButtonsOrText(
+				client, msg.Info.Chat,
+				"⚠️ Invalid Group ID",
+				fmt.Sprintf("`%s` is not a valid WhatsApp group ID.\nUsage: `.enablegroup <groupID>` or `.enablegroup all`.\nUse `.getgroupid` to pick a group interactively.", rawArg),
+				"NopeBot",
+				[]utils.QuickReply{
+					{ID: ".getgroupid", Text: "📋 Pick Group ID"},
+					{ID: ".enablegroup all", Text: "✅ Enable All Groups"},
+				},
+			)
+			return
+		}
+		groupID := targetJID.String()
+		if err := enableGroupForAccount(accountID, groupID); err != nil {
+			utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Could not re-enable group `%s`: %v", groupID, err))
+			return
+		}
+		groupLabel := fmt.Sprintf("`%s`", groupID)
+		if client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			if gi, err := client.GetGroupInfo(ctx, targetJID); err == nil && gi != nil && strings.TrimSpace(gi.Name) != "" {
+				groupLabel = fmt.Sprintf("*%s* (`%s`)", strings.TrimSpace(gi.Name), groupID)
+			}
+			cancel()
+		}
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ All features have been re-enabled for %s.", groupLabel))
+		return
+	}
+
 	if !msg.Info.IsGroup {
-		utils.SendReply(client, msg.Info.Chat, "This command can only be used in groups (or run `.enablegroup all`).")
+		utils.SendQuickButtonsOrText(
+			client, msg.Info.Chat,
+			"🔓 Enable Group",
+			"Run `.enablegroup` inside a group, pass a group ID (`.enablegroup <groupID>`), or run `.enablegroup all`.",
+			"NopeBot",
+			[]utils.QuickReply{
+				{ID: ".getgroupid", Text: "📋 Pick Group ID"},
+				{ID: ".enablegroup all", Text: "✅ Enable All Groups"},
+			},
+		)
 		return
 	}
 

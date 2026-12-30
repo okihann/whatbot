@@ -62,8 +62,8 @@ func init() {
 		{Name: "testbtn", Aliases: []string{"testbutton", "testbuttons"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental NativeFlow interactive button test message. Usage: .testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Usage: ".testbtn [native|viewonce|v2|offer|bizbot|legacy|all]", Execute: cmdTestButtons},
 		{Name: "testmenu", Aliases: []string{"testrich", "richmenu"}, Category: "owner", OwnerOnly: true, Description: "Send an experimental rich interactive menu with rich-fix (HTML/HTML2/Table/A2UI). Usage: .testmenu [html|html2|table|a2ui|all]", Usage: ".testmenu [html|html2|table|a2ui|all]", Execute: cmdTestMenu},
 		{Name: "testsreact", Aliases: []string{"sreact", "stickerreact"}, Category: "owner", OwnerOnly: true, Description: "Test native WhatsApp sticker reactions (STICKER_ANNOTATION). Reply to a message or sticker. Usage: .testsreact [label|set]", Usage: ".testsreact [label|set]", Execute: cmdTestStickerReact},
-		{Name: "tesper", Aliases: []string{"tasper", "testper", "testmention", "permention"}, Category: "owner", OwnerOnly: true, GroupOnly: true, Description: "Test per-viewer dynamic group mentions (each member sees their own tag). Usage: .tesper [Halo @user]", Usage: ".tesper [Halo @user]", Execute: cmdTestPerViewerMention},
-		{Name: "pm", Aliases: []string{"whisper", "bisik"}, Category: "general", GroupOnly: true, Description: "Send a private whisper inside a group that only one member can read (others see '...'). Usage: .pm <number|@tag> | <message> (or reply with .pm <message>)", Usage: ".pm <number|@tag> | <message>", Execute: cmdGroupWhisper},
+		{Name: "tesper", Aliases: []string{"tasper", "testper", "testmention", "permention"}, Category: "owner", OwnerOnly: true, Description: "Test per-viewer dynamic group mentions (supports group ID from DM). Usage: .tesper [groupID |] [Halo @user]", Usage: ".tesper [groupID |] [Halo @user]", Execute: cmdTestPerViewerMention},
+		{Name: "pm", Aliases: []string{"whisper", "bisik"}, Category: "general", Description: "Send a private whisper inside a group (supports group ID from DM). Usage: .pm [groupID |] <number|@tag> | <message>", Usage: ".pm [groupID |] <number|@tag> | <message>", Execute: cmdGroupWhisper},
 		{Name: "ram", Aliases: []string{"freeram", "gc", "memclean"}, Category: "owner", OwnerOnly: true, Description: "Inspect RAM/RSS usage or run immediate memory cleanup. Usage: .ram [status|clean]", Usage: ".ram [status|clean]", Execute: cmdRAM},
 	}
 	for _, c := range cmds {
@@ -1182,14 +1182,54 @@ func cmdTestStickerReact(client *whatsmeow.Client, msg *events.Message, args []s
 	}
 }
 
+func parseTesperArgs(raw string, defaultChat waTypes.JID, inGroup bool) (targetGroup waTypes.JID, template string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.Index(trimmed, "|"); idx >= 0 {
+		left := strings.TrimSpace(trimmed[:idx])
+		right := strings.TrimSpace(trimmed[idx+1:])
+		if gid, valid := utils.NormalizeGroupJID(left, !inGroup); valid {
+			if right == "" {
+				right = "Halo @user 🌀"
+			}
+			return gid, right, true
+		}
+	}
+	if trimmed != "" {
+		fields := strings.SplitN(trimmed, " ", 2)
+		if gid, valid := utils.NormalizeGroupJID(fields[0], !inGroup); valid {
+			tmpl := "Halo @user 🌀"
+			if len(fields) == 2 && strings.TrimSpace(fields[1]) != "" {
+				tmpl = strings.TrimSpace(fields[1])
+			}
+			return gid, tmpl, true
+		}
+	}
+	if inGroup {
+		if trimmed == "" {
+			trimmed = "Halo @user 🌀"
+		}
+		return defaultChat.ToNonAD(), trimmed, true
+	}
+	return waTypes.EmptyJID, "", false
+}
+
 func cmdTestPerViewerMention(client *whatsmeow.Client, msg *events.Message, args []string) {
-	if !msg.Info.IsGroup {
-		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "err.group_only"))
+	raw := strings.TrimSpace(strings.Join(args, " "))
+	targetGroup, template, ok := parseTesperArgs(raw, msg.Info.Chat, msg.Info.IsGroup)
+	if !ok {
+		utils.SendQuickButtonsOrText(
+			client, msg.Info.Chat,
+			"🌀 Per-Viewer Mention (`.tesper`)",
+			"Pass a group ID when running from DM, or run directly inside a group.\n\nUsage:\n• `.tesper <groupID> | Halo @user 🌀`\n• `.tesper <groupID>`\n• Inside a group: `.tesper [Halo @user 🌀]`",
+			"NopeBot",
+			[]utils.QuickReply{
+				{ID: ".getgroupid", Text: "📋 Pick Group ID"},
+			},
+		)
 		return
 	}
-	template := strings.TrimSpace(strings.Join(args, " "))
-	if template == "" {
-		template = "Halo @user 🌀"
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -1198,42 +1238,73 @@ func cmdTestPerViewerMention(client *whatsmeow.Client, msg *events.Message, args
 	// React with ✅ on the command message just like the reference bot.
 	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "✅"))
 
-	_, count, err := utils.SendPerViewerGroupMention(ctx, client, msg.Info.Chat, template, utils.DefaultMaxPerViewerMembers)
+	_, count, err := utils.SendPerViewerGroupMention(ctx, client, targetGroup, template, utils.DefaultMaxPerViewerMembers)
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Per-viewer mention test failed (encrypted %d): %v", count, err))
+		return
+	}
+	if targetGroup.String() != msg.Info.Chat.ToNonAD().String() {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Sent per-viewer mention to `%s` (encrypted *%d* member(s)).", targetGroup.String(), count))
 	}
 }
 
+func parseGroupWhisperArgs(raw string, msg *events.Message) (targetGroup waTypes.JID, targetInput, secretText string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.Contains(trimmed, "|") {
+		parts := strings.Split(trimmed, "|")
+		if len(parts) >= 3 {
+			gid, valid := utils.NormalizeGroupJID(parts[0], true)
+			if !valid {
+				return waTypes.EmptyJID, "", "", false
+			}
+			tUser := strings.TrimSpace(parts[1])
+			msgBody := strings.TrimSpace(strings.Join(parts[2:], "|"))
+			if tUser == "" || msgBody == "" {
+				return waTypes.EmptyJID, "", "", false
+			}
+			return gid, tUser, msgBody, true
+		}
+		if len(parts) == 2 && msg != nil && msg.Info.IsGroup {
+			tUser := strings.TrimSpace(parts[0])
+			msgBody := strings.TrimSpace(parts[1])
+			if tUser == "" || msgBody == "" {
+				return waTypes.EmptyJID, "", "", false
+			}
+			return msg.Info.Chat.ToNonAD(), tUser, msgBody, true
+		}
+		return waTypes.EmptyJID, "", "", false
+	}
+
+	if msg == nil || !msg.Info.IsGroup {
+		return waTypes.EmptyJID, "", "", false
+	}
+	// Inside a group without "|": support "@mention <secret>" or replying to a member with ".pm <secret>".
+	ctxInfo := utils.ExtractContextInfo(msg.Message)
+	if ctxInfo != nil && len(ctxInfo.GetMentionedJID()) > 0 {
+		tUser := ctxInfo.GetMentionedJID()[0]
+		parts := strings.SplitN(trimmed, " ", 2)
+		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			return msg.Info.Chat.ToNonAD(), tUser, strings.TrimSpace(parts[1]), true
+		}
+	} else if ctxInfo != nil && strings.TrimSpace(ctxInfo.GetParticipant()) != "" && trimmed != "" {
+		return msg.Info.Chat.ToNonAD(), strings.TrimSpace(ctxInfo.GetParticipant()), trimmed, true
+	}
+	return waTypes.EmptyJID, "", "", false
+}
 
 func cmdGroupWhisper(client *whatsmeow.Client, msg *events.Message, args []string) {
-	if !msg.Info.IsGroup {
-		utils.SendReply(client, msg.Info.Chat, i18n.TMsg(client, msg, "err.group_only"))
-		return
-	}
-
 	raw := strings.TrimSpace(strings.Join(args, " "))
-	var targetInput, secretText string
-
-	if idx := strings.Index(raw, "|"); idx >= 0 {
-		targetInput = strings.TrimSpace(raw[:idx])
-		secretText = strings.TrimSpace(raw[idx+1:])
-	} else {
-		// Support replying to a member with ".pm <secret>" or mentioning ".pm @user <secret>".
-		ctxInfo := utils.ExtractContextInfo(msg.Message)
-		if ctxInfo != nil && len(ctxInfo.GetMentionedJID()) > 0 {
-			targetInput = ctxInfo.GetMentionedJID()[0]
-			parts := strings.SplitN(raw, " ", 2)
-			if len(parts) == 2 {
-				secretText = strings.TrimSpace(parts[1])
-			}
-		} else if ctxInfo != nil && strings.TrimSpace(ctxInfo.GetParticipant()) != "" {
-			targetInput = strings.TrimSpace(ctxInfo.GetParticipant())
-			secretText = raw
+	targetGroup, targetInput, secretText, ok := parseGroupWhisperArgs(raw, msg)
+	if !ok {
+		conf, _ := config.LoadConfig()
+		body := "Usage:\n• In a group: `.pm 628123456789 | secret message`\n• In a group: `.pm @member | secret message` or reply with `.pm secret message`\n• From DM / any chat: `.pm <groupID> | 628123456789 | secret message`\n\n_Only the target sees the secret text; everyone else in the group sees `...`._"
+		if handlers.IsBotOrTenantOwner(client, msg, conf) {
+			utils.SendQuickButtonsOrText(client, msg.Info.Chat, "🤫 Group Private Whisper (`.pm`)", body, "NopeBot", []utils.QuickReply{
+				{ID: ".getgroupid", Text: "📋 Pick Group ID"},
+			})
+		} else {
+			utils.SendReply(client, msg.Info.Chat, "🤫 *Group Private Whisper (`.pm`)*\n"+body)
 		}
-	}
-
-	if targetInput == "" || secretText == "" {
-		utils.SendReply(client, msg.Info.Chat, "🤫 *Group Private Whisper (`.pm`)*\nUsage:\n• `.pm 628123456789 | secret message`\n• `.pm @member | secret message`\n• Reply to someone's message with `.pm secret message`\n\n_Only the target sees the secret text; everyone else in the group sees `...`._")
 		return
 	}
 
@@ -1244,12 +1315,25 @@ func cmdGroupWhisper(client *whatsmeow.Client, msg *events.Message, args []strin
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
+	// Prevent random DM strangers from whispering into arbitrary groups they aren't in.
+	isRemote := targetGroup.String() != msg.Info.Chat.ToNonAD().String()
+	if isRemote {
+		conf, _ := config.LoadConfig()
+		if !handlers.IsBotOrTenantOwner(client, msg, conf) && !utils.IsGroupMember(ctx, client, targetGroup, msg.Info.Sender, msg.Info.SenderAlt) {
+			utils.SendReply(client, msg.Info.Chat, "⛔ You must be the bot owner or a member of that group to send a remote whisper.")
+			return
+		}
+	}
+
 	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "⏳"))
 
-	_, _, err := utils.SendGroupPrivateWhisper(ctx, client, msg.Info.Chat, targetInput, secretText, "...")
+	_, resolvedTarget, err := utils.SendGroupPrivateWhisper(ctx, client, targetGroup, targetInput, secretText, "...")
 	if err != nil {
 		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("❌ Group whisper failed: %v", err))
 		return
 	}
 	_, _ = client.SendMessage(ctx, msg.Info.Chat, client.BuildReaction(msg.Info.Chat, msg.Info.Sender, msg.Info.ID, "✅"))
+	if isRemote {
+		utils.SendReply(client, msg.Info.Chat, fmt.Sprintf("✅ Sent private whisper to `%s` inside `%s`.", resolvedTarget.ToNonAD().User, targetGroup.String()))
+	}
 }

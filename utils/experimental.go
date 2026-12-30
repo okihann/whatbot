@@ -753,3 +753,83 @@ func SendGroupPrivateWhisper(
 	}
 	return resp, targetJID, nil
 }
+
+// NormalizeGroupJID parses a full group JID ("120363...@g.us" or
+// "628xxx-1600000000@g.us") or a bare group ID ("120363..." / "628xxx-1600000000")
+// into a canonical @g.us JID. When allowShortBareDigits is false, bare numeric
+// strings are only treated as group IDs if they match WhatsApp's modern
+// 120363... group prefix (>=14 digits) or legacy "<digits>-<digits>" format,
+// preventing accidental confusion with normal phone numbers or message text.
+func NormalizeGroupJID(raw string, allowShortBareDigits bool) (waTypes.JID, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "`\"'<>")
+	if s == "" {
+		return waTypes.EmptyJID, false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasSuffix(lower, "@"+waTypes.GroupServer) {
+		parsed, err := waTypes.ParseJID(s)
+		if err != nil || parsed.User == "" || parsed.Server != waTypes.GroupServer {
+			return waTypes.EmptyJID, false
+		}
+		return parsed.ToNonAD(), true
+	}
+	if strings.Contains(s, "@") {
+		return waTypes.EmptyJID, false
+	}
+	// Legacy group JID format: "<creatorPhone>-<unixTimestamp>"
+	if strings.Contains(s, "-") {
+		parts := strings.Split(s, "-")
+		if len(parts) == 2 && isAllDigits(parts[0]) && isAllDigits(parts[1]) && len(parts[0]) >= 6 && len(parts[1]) >= 6 {
+			return waTypes.NewJID(s, waTypes.GroupServer), true
+		}
+		return waTypes.EmptyJID, false
+	}
+	if !isAllDigits(s) {
+		return waTypes.EmptyJID, false
+	}
+	if allowShortBareDigits && len(s) >= 6 {
+		return waTypes.NewJID(s, waTypes.GroupServer), true
+	}
+	if strings.HasPrefix(s, "120363") && len(s) >= 14 {
+		return waTypes.NewJID(s, waTypes.GroupServer), true
+	}
+	return waTypes.EmptyJID, false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsGroupMember reports whether senderPhoneOrJID is currently a participant of groupJID.
+func IsGroupMember(ctx context.Context, client *whatsmeow.Client, groupJID waTypes.JID, senderJID, senderAlt waTypes.JID) bool {
+	if client == nil || groupJID.Server != waTypes.GroupServer {
+		return false
+	}
+	gi, err := client.GetGroupInfo(ctx, groupJID)
+	if err != nil || gi == nil {
+		return false
+	}
+	if _, ok := resolveGroupParticipantTarget(gi, senderJID.ToNonAD().String(), gi.AddressingMode == waTypes.AddressingModeLID); ok {
+		return true
+	}
+	if !senderAlt.IsEmpty() {
+		if _, ok := resolveGroupParticipantTarget(gi, senderAlt.ToNonAD().String(), gi.AddressingMode == waTypes.AddressingModeLID); ok {
+			return true
+		}
+	}
+	if pn := ResolvePhoneNumber(client, senderJID, senderAlt); pn != "" {
+		if _, ok := resolveGroupParticipantTarget(gi, pn, gi.AddressingMode == waTypes.AddressingModeLID); ok {
+			return true
+		}
+	}
+	return false
+}

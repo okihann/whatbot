@@ -109,3 +109,23 @@ func TestBuildGroupWhisperMessageAndTargetResolution(t *testing.T) {
 		t.Fatalf("expected phone lookup to resolve to 9990002@lid, got (%s, %v)", resolved, ok)
 	}
 }
+
+func TestNormalizeGroupJID(t *testing.T) {
+	if gid, ok := NormalizeGroupJID("120363000000000001@g.us", false); !ok || gid.String() != "120363000000000001@g.us" {
+		t.Fatalf("expected full group JID, got (%s, %v)", gid, ok)
+	}
+	if gid, ok := NormalizeGroupJID("120363000000000001", false); !ok || gid.String() != "120363000000000001@g.us" {
+		t.Fatalf("expected modern bare group ID, got (%s, %v)", gid, ok)
+	}
+	if gid, ok := NormalizeGroupJID("628123456789-1600000000", false); !ok || gid.String() != "628123456789-1600000000@g.us" {
+		t.Fatalf("expected legacy group ID, got (%s, %v)", gid, ok)
+	}
+	// Normal phone number must NOT be mistaken for a group ID when allowShortBareDigits=false.
+	if _, ok := NormalizeGroupJID("628999778909", false); ok {
+		t.Fatal("expected phone number to be rejected when allowShortBareDigits=false")
+	}
+	// Reject user JIDs.
+	if _, ok := NormalizeGroupJID("628999778909@s.whatsapp.net", true); ok {
+		t.Fatal("expected @s.whatsapp.net to be rejected as group JID")
+	}
+}

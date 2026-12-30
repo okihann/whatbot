@@ -103,6 +103,7 @@ var disabledGroupAllowedCommands = map[string]bool{
 	"unbanchat":       true,
 	"disableallgroup": true,
 	"banchat":         true,
+	"getgroupid":      true,
 }
 
 // IsGroupDisabled reports whether bot activity is disabled in groupID for this

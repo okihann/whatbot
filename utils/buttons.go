@@ -451,6 +451,110 @@ func RenderButtonsAsText(buttons []QuickReply) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// SelectRow is a single selectable item inside a NativeFlow single_select list menu.
+type SelectRow struct {
+	Title       string
+	Description string
+	ID          string
+}
+
+// SelectSection groups rows under a section heading inside a single_select menu.
+type SelectSection struct {
+	Title string
+	Rows  []SelectRow
+}
+
+// SendSingleSelectOrText sends a NativeFlow interactive single_select dropdown
+// menu (with optional extra quick-reply buttons) and falls back cleanly to
+// plain numbered text if NativeFlow delivery fails.
+func SendSingleSelectOrText(
+	client *whatsmeow.Client,
+	jid waTypes.JID,
+	title, body, footer, buttonLabel string,
+	sections []SelectSection,
+	extraButtons []InteractiveButton,
+) (whatsmeow.SendResponse, error) {
+	if client == nil {
+		return whatsmeow.SendResponse{}, nil
+	}
+	if strings.TrimSpace(buttonLabel) == "" {
+		buttonLabel = "📋 Select Option"
+	}
+
+	type wireRow struct {
+		Title       string `json:"title"`
+		Description string `json:"description,omitempty"`
+		ID          string `json:"id"`
+	}
+	type wireSection struct {
+		Title string    `json:"title"`
+		Rows  []wireRow `json:"rows"`
+	}
+	wireSections := make([]wireSection, 0, len(sections))
+	for _, sec := range sections {
+		if len(sec.Rows) == 0 {
+			continue
+		}
+		rows := make([]wireRow, 0, len(sec.Rows))
+		for _, r := range sec.Rows {
+			rows = append(rows, wireRow{
+				Title:       r.Title,
+				Description: r.Description,
+				ID:          r.ID,
+			})
+		}
+		wireSections = append(wireSections, wireSection{
+			Title: sec.Title,
+			Rows:  rows,
+		})
+	}
+
+	if len(wireSections) > 0 {
+		params, err := json.Marshal(map[string]any{
+			"title":    buttonLabel,
+			"sections": wireSections,
+		})
+		if err == nil {
+			btns := make([]InteractiveButton, 0, 1+len(extraButtons))
+			btns = append(btns, InteractiveButton{
+				Name:          "single_select",
+				DisplayText:   buttonLabel,
+				RawParamsJSON: string(params),
+			})
+			btns = append(btns, extraButtons...)
+			if resp, sendErr := SendInteractiveButtons(client, jid, title, body, footer, btns, InteractiveOptions{}); sendErr == nil {
+				return resp, nil
+			}
+		}
+	}
+
+	// Clean plain-text fallback when interactive single_select cannot be delivered.
+	var b strings.Builder
+	if strings.TrimSpace(title) != "" {
+		b.WriteString("*" + strings.TrimSpace(title) + "*\n")
+	}
+	if strings.TrimSpace(body) != "" {
+		b.WriteString(strings.TrimSpace(body) + "\n")
+	}
+	for _, sec := range sections {
+		if len(sec.Rows) == 0 {
+			continue
+		}
+		b.WriteString("\n*" + sec.Title + "*\n")
+		for _, r := range sec.Rows {
+			if r.Description != "" {
+				b.WriteString("• " + r.Title + " — `" + r.Description + "`\n")
+			} else {
+				b.WriteString("• " + r.Title + "\n")
+			}
+		}
+	}
+	if strings.TrimSpace(footer) != "" {
+		b.WriteString("\n_" + strings.TrimSpace(footer) + "_")
+	}
+	return SendReply(client, jid, strings.TrimSpace(b.String()))
+}
+
 // ExtractButtonID returns the chosen button ID, or "" for non-button messages.
 func ExtractButtonID(msg *waE2E.Message) string {
 	core := UnwrapMessage(msg)
@@ -459,6 +563,12 @@ func ExtractButtonID(msg *waE2E.Message) string {
 	}
 	if br := core.GetButtonsResponseMessage(); br != nil {
 		return br.GetSelectedButtonID()
+	}
+	if lr := core.GetListResponseMessage(); lr != nil {
+		if ssr := lr.GetSingleSelectReply(); ssr != nil && ssr.GetSelectedRowID() != "" {
+			return ssr.GetSelectedRowID()
+		}
+		return lr.GetTitle()
 	}
 	if tr := core.GetTemplateButtonReplyMessage(); tr != nil {
 		return tr.GetSelectedID()
