@@ -702,6 +702,35 @@ func runCustomJS(rec *db.CustomCommandRecord, client *whatsmeow.Client, msg *eve
 		return ""
 	})
 
+	// relayRaw(jidStr, text) — literal Baileys-style relayMessage:
+	// encrypt ExtendedTextMessage into a raw <message> node and push via SendNode.
+	_ = vm.Set("relayRaw", func(jidStr, text string) string {
+		if client == nil {
+			return "no client"
+		}
+		jid, err := waTypes.ParseJID(strings.TrimSpace(jidStr))
+		if err != nil || jid.IsEmpty() {
+			return "invalid JID"
+		}
+		msg := &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String(text),
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+	
+		di := client.DangerousInternals()
+		node, eerr := di.EncryptMessage(ctx, jid, msg)
+		if eerr != nil {
+			return eerr.Error()
+		}
+		if serr := di.SendNode(ctx, node); serr != nil {
+			return serr.Error()
+		}
+		return ""
+	})
+
 	// resolveGroupJID(input) — accepts a chat.whatsapp.com invite link OR a
 	// canonical "120363...@g.us" JID and returns the group JID string.
 	_ = vm.Set("resolveGroupJID", func(input string) string {
