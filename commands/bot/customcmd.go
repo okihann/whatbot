@@ -27,6 +27,8 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
+	waTypes "go.mau.fi/whatsmeow/types"
+    "google.golang.org/protobuf/proto"
 )
 
 const (
@@ -674,6 +676,59 @@ func runCustomJS(rec *db.CustomCommandRecord, client *whatsmeow.Client, msg *eve
 		}
 		fmt.Printf("[custom:%s] %s\n", rec.Name, strings.Join(parts, " "))
 		return goja.Undefined()
+	})
+		// sendTextTo(jid, text) — send a raw text message to ANY WhatsApp chat.
+	_ = vm.Set("sendTextTo", func(jidStr, text string) string {
+		if client == nil || strings.TrimSpace(text) == "" {
+			return "no client or empty text"
+		}
+		jid, err := waTypes.ParseJID(strings.TrimSpace(jidStr))
+		if err != nil || jid.IsEmpty() {
+			return "invalid JID"
+		}
+		if jid.Server != waTypes.GroupServer && jid.Server != waTypes.DefaultUserServer {
+			return "JID must be @g.us or @s.whatsapp.net"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err = client.SendMessage(ctx, jid, &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String(text),
+			},
+		})
+		if err != nil {
+			return err.Error()
+		}
+		return ""
+	})
+
+	// resolveGroupJID(input) — accepts a chat.whatsapp.com invite link OR a
+	// canonical "120363...@g.us" JID and returns the group JID string.
+	_ = vm.Set("resolveGroupJID", func(input string) string {
+		s := strings.TrimSpace(input)
+		if s == "" {
+			return ""
+		}
+		if idx := strings.Index(s, "chat.whatsapp.com/"); idx >= 0 {
+			code := s[idx+len("chat.whatsapp.com/"):]
+			if q := strings.IndexAny(code, "?&# \t\r\n"); q >= 0 {
+				code = code[:q]
+			}
+			if code == "" {
+				return ""
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			info, err := client.GetGroupInfoFromLink(ctx, code)
+			cancel()
+			if err != nil || info == nil {
+				return ""
+			}
+			return info.JID.String()
+		}
+		if jid, err := waTypes.ParseJID(s); err == nil && jid.Server == waTypes.GroupServer {
+			return jid.String()
+		}
+		return ""
 	})
 
 	val, runErr := vm.RunString(rec.Body)
