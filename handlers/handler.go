@@ -294,9 +294,11 @@ var builtinSubcommandAliases = map[string]string{
 	"resetrespon": "clear",
 }
 
-// RegisterCommand adds a new command (and any lowercase aliases) to the registry,
-// normalizing its category into one of the 9 canonical groups and ensuring all
-// owner-only commands live under the hidden "owner" category.
+var builtinCommands = make(map[string]bool)
+
+// RegisterCommand adds a new built-in command (and any lowercase aliases) to the
+// registry, normalizing its category into one of the 9 canonical groups and
+// ensuring all owner-only commands live under the hidden "owner" category.
 func RegisterCommand(cmd types.Command) {
 	name := strings.ToLower(strings.TrimSpace(cmd.Name))
 	if name == "" {
@@ -323,13 +325,71 @@ func RegisterCommand(cmd types.Command) {
 	}
 	Commands[name] = cmd
 	PrimaryCommands[name] = cmd
+	builtinCommands[name] = true
 	for _, alias := range cmd.Aliases {
 		a := strings.ToLower(strings.TrimSpace(alias))
 		if a != "" && a != name {
 			Commands[a] = cmd
+			builtinCommands[a] = true
 		}
 	}
 	fmt.Printf("Registered command: %s\n", cmd.Name)
+}
+
+// IsBuiltinCommand reports whether name (or alias) belongs to a compiled-in command.
+func IsBuiltinCommand(name string) bool {
+	return builtinCommands[strings.ToLower(strings.TrimSpace(name))]
+}
+
+// RegisterCustomCommand dynamically registers (or updates) a runtime custom
+// command created via .addcommand without ever overwriting built-in commands.
+func RegisterCustomCommand(cmd types.Command) error {
+	name := strings.ToLower(strings.TrimSpace(cmd.Name))
+	if name == "" {
+		return fmt.Errorf("command name is empty")
+	}
+	if builtinCommands[name] {
+		return fmt.Errorf("cannot overwrite built-in command %q", name)
+	}
+	// Clean any old aliases if updating an existing custom command.
+	UnregisterCustomCommand(name)
+
+	cmd.Name = name
+	cmd.Category = i18n.NormalizeCategory(cmd.Category)
+	if cmd.OwnerOnly || cmd.Category == i18n.CatOwner {
+		cmd.Category = i18n.CatOwner
+		cmd.OwnerOnly = true
+	}
+	if strings.TrimSpace(cmd.Description) == "" {
+		cmd.Description = "Custom command."
+	}
+	Commands[name] = cmd
+	PrimaryCommands[name] = cmd
+	for _, alias := range cmd.Aliases {
+		a := strings.ToLower(strings.TrimSpace(alias))
+		if a != "" && a != name && !builtinCommands[a] {
+			Commands[a] = cmd
+		}
+	}
+	return nil
+}
+
+// UnregisterCustomCommand removes a dynamic custom command and its aliases.
+func UnregisterCustomCommand(name string) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || builtinCommands[name] {
+		return
+	}
+	if existing, ok := PrimaryCommands[name]; ok {
+		for _, alias := range existing.Aliases {
+			a := strings.ToLower(strings.TrimSpace(alias))
+			if a != "" && !builtinCommands[a] {
+				delete(Commands, a)
+			}
+		}
+	}
+	delete(PrimaryCommands, name)
+	delete(Commands, name)
 }
 
 // IsCommandAvailable reports whether a command is currently enabled.

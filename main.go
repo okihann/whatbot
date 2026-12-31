@@ -18,7 +18,7 @@ import (
 	"bot/ai"
 	_ "bot/commands/animanga"
 	_ "bot/commands/audiofx"
-	_ "bot/commands/bot"
+	botcmd "bot/commands/bot"
 	_ "bot/commands/confess"
 	_ "bot/commands/downloader"
 	_ "bot/commands/fun"
@@ -734,6 +734,7 @@ func main() {
 		panic(fmt.Sprintf("FATAL: Could not open botdata SQLite: %v", err))
 	}
 	db.SetBotStore(botStore)
+	botcmd.LoadCustomCommands()
 
 	// Enforce bounded disk storage on startup so previously accumulated webmedia/WAL/temp files are reclaimed immediately.
 	storagePolicy := db.DefaultStoragePolicyFromEnv()

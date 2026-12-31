@@ -75,6 +75,31 @@ func initExtraSchema(conn *sql.DB) error {
 		PRIMARY KEY (account_id, group_jid)
 	);
 	CREATE INDEX IF NOT EXISTS idx_tgs_account ON tenant_group_states (account_id);
+
+	CREATE TABLE IF NOT EXISTS custom_commands (
+		name          TEXT PRIMARY KEY,
+		kind          TEXT NOT NULL DEFAULT 'text',
+		category      TEXT NOT NULL DEFAULT 'general',
+		description   TEXT NOT NULL DEFAULT '',
+		body          TEXT NOT NULL DEFAULT '',
+		api_url       TEXT NOT NULL DEFAULT '',
+		api_json_path TEXT NOT NULL DEFAULT '',
+		media_path    TEXT NOT NULL DEFAULT '',
+		media_mime    TEXT NOT NULL DEFAULT '',
+		media_type    TEXT NOT NULL DEFAULT '',
+		owner_only    INTEGER NOT NULL DEFAULT 0,
+		group_only    INTEGER NOT NULL DEFAULT 0,
+		admin_only    INTEGER NOT NULL DEFAULT 0,
+		created_by    TEXT NOT NULL DEFAULT '',
+		updated_at    INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS custom_cmd_kv (
+		cmd_name TEXT NOT NULL,
+		key      TEXT NOT NULL,
+		val      TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (cmd_name, key)
+	);
 	`
 	if _, err := conn.Exec(extra); err != nil {
 		return err
@@ -436,3 +461,169 @@ func (s *BotStore) ClearTenantGroupStates(accountID string, banned, explicit boo
 	return err
 }
 
+
+// --- Dynamic Custom Commands & Per-Command KV Store ---
+
+// CustomCommandRecord stores a runtime command created via .addcommand.
+// Kind is one of: "text", "api", "media", "js".
+type CustomCommandRecord struct {
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Category    string `json:"category"`
+	Description string `json:"description"`
+	Body        string `json:"body"`
+	APIURL      string `json:"apiUrl"`
+	APIJSONPath string `json:"apiJsonPath"`
+	MediaPath   string `json:"mediaPath"`
+	MediaMime   string `json:"mediaMime"`
+	MediaType   string `json:"mediaType"`
+	OwnerOnly   bool   `json:"ownerOnly"`
+	GroupOnly   bool   `json:"groupOnly"`
+	AdminOnly   bool   `json:"adminOnly"`
+	CreatedBy   string `json:"createdBy"`
+	UpdatedAt   int64  `json:"updatedAt"`
+}
+
+func (s *BotStore) SaveCustomCommand(rec *CustomCommandRecord) error {
+	if s == nil || rec == nil || strings.TrimSpace(rec.Name) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = time.Now().Unix()
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO custom_commands (
+			name, kind, category, description, body, api_url, api_json_path,
+			media_path, media_mime, media_type, owner_only, group_only, admin_only, created_by, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			kind = excluded.kind,
+			category = excluded.category,
+			description = excluded.description,
+			body = excluded.body,
+			api_url = excluded.api_url,
+			api_json_path = excluded.api_json_path,
+			media_path = excluded.media_path,
+			media_mime = excluded.media_mime,
+			media_type = excluded.media_type,
+			owner_only = excluded.owner_only,
+			group_only = excluded.group_only,
+			admin_only = excluded.admin_only,
+			created_by = excluded.created_by,
+			updated_at = excluded.updated_at
+	`, strings.ToLower(strings.TrimSpace(rec.Name)), rec.Kind, rec.Category, rec.Description,
+		rec.Body, rec.APIURL, rec.APIJSONPath, rec.MediaPath, rec.MediaMime, rec.MediaType,
+		boolInt(rec.OwnerOnly), boolInt(rec.GroupOnly), boolInt(rec.AdminOnly), rec.CreatedBy, rec.UpdatedAt)
+	return err
+}
+
+func (s *BotStore) GetCustomCommand(name string) (*CustomCommandRecord, error) {
+	if s == nil || strings.TrimSpace(name) == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var r CustomCommandRecord
+	var ow, gr, ad int
+	err := s.db.QueryRow(`
+		SELECT name, kind, category, description, body, api_url, api_json_path,
+		       media_path, media_mime, media_type, owner_only, group_only, admin_only, created_by, updated_at
+		FROM custom_commands WHERE name = ?
+	`, strings.ToLower(strings.TrimSpace(name))).Scan(
+		&r.Name, &r.Kind, &r.Category, &r.Description, &r.Body, &r.APIURL, &r.APIJSONPath,
+		&r.MediaPath, &r.MediaMime, &r.MediaType, &ow, &gr, &ad, &r.CreatedBy, &r.UpdatedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.OwnerOnly = ow != 0
+	r.GroupOnly = gr != 0
+	r.AdminOnly = ad != 0
+	return &r, nil
+}
+
+func (s *BotStore) ListCustomCommands() ([]*CustomCommandRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`
+		SELECT name, kind, category, description, body, api_url, api_json_path,
+		       media_path, media_mime, media_type, owner_only, group_only, admin_only, created_by, updated_at
+		FROM custom_commands ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*CustomCommandRecord
+	for rows.Next() {
+		var r CustomCommandRecord
+		var ow, gr, ad int
+		if rows.Scan(
+			&r.Name, &r.Kind, &r.Category, &r.Description, &r.Body, &r.APIURL, &r.APIJSONPath,
+			&r.MediaPath, &r.MediaMime, &r.MediaType, &ow, &gr, &ad, &r.CreatedBy, &r.UpdatedAt,
+		) == nil {
+			r.OwnerOnly = ow != 0
+			r.GroupOnly = gr != 0
+			r.AdminOnly = ad != 0
+			out = append(out, &r)
+		}
+	}
+	return out, nil
+}
+
+func (s *BotStore) DeleteCustomCommand(name string) error {
+	if s == nil || strings.TrimSpace(name) == "" {
+		return nil
+	}
+	n := strings.ToLower(strings.TrimSpace(name))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.db.Exec(`DELETE FROM custom_cmd_kv WHERE cmd_name = ?`, n)
+	_, err := s.db.Exec(`DELETE FROM custom_commands WHERE name = ?`, n)
+	return err
+}
+
+func (s *BotStore) GetCustomKV(cmdName, key string) (string, bool) {
+	if s == nil || cmdName == "" || key == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var val string
+	err := s.db.QueryRow(`SELECT val FROM custom_cmd_kv WHERE cmd_name = ? AND key = ?`, strings.ToLower(cmdName), key).Scan(&val)
+	if err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+func (s *BotStore) SetCustomKV(cmdName, key, val string) error {
+	if s == nil || cmdName == "" || key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO custom_cmd_kv (cmd_name, key, val) VALUES (?, ?, ?)
+		ON CONFLICT(cmd_name, key) DO UPDATE SET val = excluded.val
+	`, strings.ToLower(cmdName), key, val)
+	return err
+}
+
+func (s *BotStore) DeleteCustomKV(cmdName, key string) error {
+	if s == nil || cmdName == "" || key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM custom_cmd_kv WHERE cmd_name = ? AND key = ?`, strings.ToLower(cmdName), key)
+	return err
+}
